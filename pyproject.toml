@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61,<85"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-tg"
+version = "0.1.0"
+description = "Telegram front door to one Rex pane via muse-rex-bridge, approval-gated"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Chris Maguire" }]
+keywords = ["rex", "superlogical", "telegram", "terminal", "ai-agents", "muse"]
+dependencies = ["muse-rex-bridge>=0.10.0,<1.0"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Topic :: Terminals",
+]
+
+[project.scripts]
+muse-tg = "muse_tg:main"
+
+[tool.setuptools]
+py-modules = ["muse_tg", "muse_tg_ui"]

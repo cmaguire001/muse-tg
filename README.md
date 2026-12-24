@@ -1,0 +1,207 @@
+# muse-tg
+
+**Telegram front door to one Rex pane — nothing typed without your Approve tap.**
+
+> **Alpha, niche by design.** Personal/portfolio software for Windows
+> Rex Server users, not a supported product. Token storage is
+> Windows-only (DPAPI); the home-PC daemon path still needs its first
+> live dogfood run (see Honest limits) — install from a checkout, not
+> PyPI, and test on a scratch pane first.
+
+```
+Telegram on your phone
+  -> muse-tg daemon (your Windows PC, long polling, no public port)
+  -> muse-rex-bridge guard + hash-only audit
+  -> Rex Server pane (OpenCode/DeepSeek, pi, any terminal program)
+```
+
+Muse (or any supervisor) can watch the same pane through
+[muse-rex-bridge](https://github.com/cmaguire001/muse-rex-bridge) while
+you steer from Telegram. This exists because
+[rex-tg](https://github.com/arrokh/rex-tg) is macOS-only and links only
+pi/Claude Code/Codex; Rex Server runs on Windows, and this daemon is the
+Windows-side Telegram layer for it. It is deliberately smaller than
+rex-tg: **one paired owner, one private chat, one pane, foreground
+daemon.** No topics, no multi-agent queue, no service install.
+
+## How a send works
+
+1. You message the bot any text, e.g. `y` or a prompt for your agent.
+2. The bot replies with an approval card: the exact text, a
+   display-only supervisor verdict (🟢/🟡/🔴, never gates typing), and
+   **Approve / Deny / Edit** buttons. Nothing has been typed yet.
+   Edit discards the pending text; your next message becomes a fresh
+   approval — the payload is never mutated in place.
+3. Approve types it into the pane through muse-rex-bridge (which
+   re-validates the target and text and writes its own audit entry).
+   The card edits in place to its terminal state. Deny, expiry
+   (5 min), pause, unpair, kill, pane change, or daemon restart all
+   discard the pending approval.
+4. Auto-reply: after an approved send the daemon watches the pane
+   (capture poll every 10s, screen must change from the pre-send
+   baseline and be stable twice) and pushes ONE result card
+   unprompted — done (shell prompt returned), waiting ([y/n]/menu),
+   error, or still-working after 10 minutes (Keep waiting resumes).
+   Pause/kill/unpair/a new message cancels the watch. No passive
+   mirroring beyond this single post-send watch.
+5. Waiting-answer buttons: a waiting card whose prompt is a [y/n]
+   question or a numbered menu at the screen tail carries tappable
+   choices (Yes/No, or `1 · label` rows). The tap is the approval
+   for that exact text (`y`/`n`/digit) — single-use, 5-minute
+   expiry, bound to nonce + exact screen hash + choices hash +
+   pane + generation + owner/chat. Before typing, state is re-read
+   and the pane re-captured: any screen change, pause/kill/unpair,
+   pane/generation change, or a manual message superseding it means
+   nothing is typed. After a delivered answer the watch restarts,
+   so the next result card pushes itself. Ambiguous screens (a
+   numbered findings list, a stale [y/n] above a shell prompt) get
+   no buttons; type + approve manually instead.
+
+A pinned status card (created on pair or `/status`, edited in place)
+shows pane/pause state with Tail/Pause/Resume/Refresh buttons bound
+to the state generation they were rendered for — a tap from a card
+rendered before a pause/resume/unpair/pane change is stale and does
+nothing but refresh the card. Unpair/kill stay typed commands, never
+one-tap buttons. `/capture`
+returns a summary card with a Raw tail toggle (screen, not scrollback).
+
+Commands: `/status`, `/capture` (pane screen, sanitized), `/pause`,
+`/resume`, `/kill` (stop daemon, stay paused), `/unpair yes`, `/help`.
+Use `/send <text>` to type agent slash-commands like `/compact`.
+
+## Setup (Windows PC)
+
+Prereqs: Python 3.9+, Rex Server running with a session you can name,
+a Telegram account with two-step verification on, and a bot from
+@BotFather. Keep the bot token private — it is pasted only into the
+hidden local prompt below, never into chat, argv, env, or a file.
+
+```powershell
+# from this repo checkout (pulls muse-rex-bridge>=0.10.0,<1.0):
+pip install .
+muse-tg login --expect-username your_bot_username   # hidden token prompt
+muse-tg set-pane <rex-session-id>   # id preferred over reusable label
+muse-tg doctor
+muse-tg pair        # prints a one-time /start code (10 min)
+muse-tg run         # foreground daemon; Ctrl+C stops
+```
+
+Then in Telegram, send `/start <code>` to your bot, then `/status`,
+`/capture`, and a harmless text like `echo hello` (approve it, then
+`/capture` again). First test against a scratch pane, not real work.
+
+State lives in `~/.muse-tg/` (`state.json`, `audit.jsonl`,
+`token.dpapi`). The token blob is Windows DPAPI-encrypted for your
+Windows user; copying it elsewhere does not decrypt it. On
+non-Windows there is no token storage: `muse-tg run --token-prompt`
+keeps it in memory for that run only.
+
+Local controls, usable while the daemon runs in another terminal:
+`muse-tg pause`, `muse-tg unpair`, `muse-tg logout`. The daemon
+re-reads state on every update and again immediately before typing,
+and only one daemon may run at a time.
+
+**What actually revokes the phone** (kill-switch truth): local
+`muse-tg unpair`, stopping the daemon, or revoking the token in
+@BotFather. `pause` is only a typing block and the paired phone can
+`/resume` it, so pause does not lock out a compromised Telegram
+account. `logout` deletes the stored token and a running daemon
+notices within one poll cycle and stops. Ctrl+C stops the daemon
+and leaves it paused.
+
+## Security model — read this first
+
+- **Telegram bot chats are not end-to-end encrypted.** Pane captures
+  you request are visible to Telegram. Do not point this at panes
+  handling secrets, and treat the paired Telegram account as a
+  terminal keyboard: whoever holds it (plus an Approve tap) can type
+  into the pane. Two-step verification on the Telegram account is
+  part of the security model, not a suggestion.
+- **Pairing:** one-time code, 10-minute expiry, 5 attempts, stored
+  only as a SHA-256 hash, generated locally. First pairing wins;
+  re-pairing requires local `muse-tg unpair` first. No live code (or a
+  wrong code) = the bot is silent to everyone. Attempts are global,
+  so a stranger who finds the bot during the 10-minute window can
+  burn all 5 and kill the code — annoying, not a breach; generate a
+  fresh code locally. Verify who paired with `muse-tg status`
+  (owner/chat ids are printed locally).
+- **Owner-only:** updates must come from the paired user in the
+  paired private chat. Groups, channels, bots, forwards, edited
+  messages, and messages queued while the daemon was offline
+  (older than 5 minutes; pending updates are also dropped at startup)
+  are ignored. Strangers get silence, not an error that confirms the
+  bot is alive.
+- **Approval binding:** pending text lives in memory only, bound to a
+  single-use nonce, its SHA-256, the pane, and a state generation
+  counter that bumps on pause/resume/unpair/kill/pane-change/pairing.
+  Approval re-reads state from disk immediately before typing, so a
+  local pause/unpair wins over an in-flight Approve tap. Residual,
+  stated honestly: an unpair landing *during* the bridge send itself
+  cannot recall text already typed — capture the pane to see state.
+- **Refusals mirror and extend the bridge:** empty, multiline,
+  control-character, tab (tab-completion would alter the approved
+  text), Unicode format/bidi characters (preview spoofing),
+  trailing backslash/backtick (line-continuation), flag-like, and
+  over-1500-char text are refused (the cap keeps the approval preview
+  exact). A failed/uncertain send is never blind-retried; the bot
+  tells you to `/capture` first. Approval binds the pane *target*:
+  pin a session_id, because a label can be reused by a recreated
+  session, focus can move inside a session, and pane context can
+  change between preview and Approve — `/capture` before approving
+  anything consequential.
+- **Audit:** hash-only JSONL in `~/.muse-tg/audit.jsonl` plus the
+  bridge's own send audit. No message or pane text is ever logged.
+  Sends, captures, and auto-reply result cards fail closed if the
+  audit log is not writable (the card is suppressed, not sent
+  unaudited). `audit.jsonl` is still sensitive-ish local data: it
+  holds pane labels and hashes of short texts.
+- **Token:** hidden prompt only, DPAPI blob at rest, never in argv /
+  env / plaintext / logs / errors. `login` verifies via `getMe` that
+  the token belongs to the expected bot before storing it; `run`
+  re-verifies against the stored username. If the token may have
+  leaked, revoke it in @BotFather — that is the real kill switch for
+  the bot itself.
+- **No inbound surface:** long polling only. No webhook, no listening
+  port, nothing to expose through Tailscale or a firewall.
+
+## Honest limits (MVP)
+
+- Foreground only: no Windows service/Task Scheduler install yet, so
+  the daemon dies with its terminal. The PC must stay awake with Rex
+  running; muse-tg cannot wake it or start Rex.
+- One pane, chosen locally. Switching panes is a local command, by
+  design — Telegram cannot retarget typing.
+- No passive mirroring/streaming: the bot speaks on `/capture`,
+  approval previews, and the single auto-reply card after an
+  approved send. Classification is screen heuristics (prompt =
+  done, [y/n] = waiting); ambiguous output times out honestly
+  instead of claiming completion.
+- DPAPI storage and the real Rex/Telegram path need a first live run
+  on the Windows PC; the test suite is fully offline (fake Telegram,
+  fake bridge, fake clock).
+- The PC clock must be roughly correct: messages older than 5 minutes
+  are ignored as stale, so a badly skewed clock makes the bot silent.
+- `MUSE_TG_HOME` and proxy environment variables are trusted-local
+  inputs; do not set them from untrusted sources.
+
+Explicit non-goals: multi-pane/topics, passive mirroring, file
+upload, non-Windows token storage, hosted relay, service install.
+
+## Tests
+
+```sh
+python -m unittest -v
+```
+
+105 offline tests: pairing window/attempts/expiry, owner-only silence,
+approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
+change), stranger-tap does not consume approval, refusals, capture
+sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
+corrupt-state fail-closed, hash-only audit (incl. auto-reply
+fail-closed), no-plaintext token store, token never in errors,
+approval/result/status cards, auto-reply watch, smarter summary,
+waiting-answer buttons, stale status-button generation binding.
+
+## License
+
+MIT
