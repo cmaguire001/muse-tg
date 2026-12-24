@@ -56,7 +56,12 @@ daemon.** No topics, no multi-agent queue, no service install.
    persisted in `watch.json` with no pane/message text (pane label, owner/chat ids, hashes, timestamps): a daemon/relay
    restart resumes it silently (a timed-out watch gets a fresh
    Keep waiting card) or reports it lost. Plain restarts send no
-   Telegram message; only lost/corrupt-watch reports ping. A watch that finished while the relay
+   Telegram message; only real-loss reports ping: a lost/corrupt
+   watch, or owner messages/taps that were queued while the relay
+   was down and dropped unexecuted at startup (the queue is peeked
+   at without acking or executing anything, counted, and reported
+   in one ping with no message text; an empty or strangers-only
+   queue stays silent). A watch that finished while the relay
    was down fires Done on the first poll after restart, not Still
    working. Periodic captures are stitched into a
    memory-only transcript before lines scroll off, so a long
@@ -257,7 +262,8 @@ and leaves it paused.
   design — Telegram cannot retarget typing.
 - No passive mirroring/streaming: the bot speaks on `/capture`,
   approval previews, the single auto-reply card after an approved
-  send, and lost/corrupt-watch restart reports — plus the pinned status
+  send, and real-loss restart reports (lost/corrupt watch, or
+  owner messages dropped while down) — plus the pinned status
   card auto-edits itself while a watch runs (state changes, at most
   every 30s for ages, to expire the last-activity line about
   5 minutes after a watch finishes, and to retry failed
@@ -291,7 +297,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-210 offline tests: pairing window/attempts/expiry, owner-only silence,
+222 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -300,7 +306,8 @@ fail-closed), no-plaintext token store, token never in errors,
 approval/result/status cards, auto-reply watch, smarter summary,
 waiting-answer buttons, stale status-button generation binding,
 shell-foreground guard + override, watch persistence/restart
-reconciliation, status headline/working-vs-quiet/foreground
+reconciliation, dropped-owner-message restart ping (stranger/empty
+queue silence, peek failure, 100-update cap), status headline/working-vs-quiet/foreground
 detail, capture
 truncation labelling, transcript stitching, raw/full-output paging.
 

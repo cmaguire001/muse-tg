@@ -431,11 +431,14 @@ class AuditLog:
     def record(self, event: str, *, outcome: str, generation: int,
                text: Optional[str] = None, pane: Optional[str] = None,
                user_id: Optional[int] = None,
-               message_id: Optional[int] = None) -> None:
+               message_id: Optional[int] = None,
+               count: Optional[int] = None) -> None:
         entry = {
             "ts": _now_iso(), "event": event, "outcome": outcome,
             "generation": generation,
         }
+        if count is not None:
+            entry["count"] = count
         if text is not None:
             entry["text_sha256"] = _sha256(text)
             entry["text_len"] = len(text)
@@ -679,9 +682,14 @@ class TelegramClient:
         startup means messages queued while offline never execute."""
         self._call("deleteWebhook", {"drop_pending_updates": True})
 
-    def get_updates(self, offset: int, timeout: int = 30) -> list[dict]:
+    def get_updates(self, offset: int, timeout: int = 30,
+                    limit: int = 100) -> list[dict]:
+        # Telegram confirms (acks) an update only once getUpdates is
+        # called with an offset higher than its update_id, so offset=0
+        # peeks at the pending queue without acking anything in it.
+        # limit is capped at 100 by the Bot API.
         result = self._call("getUpdates", {
-            "offset": offset, "timeout": timeout,
+            "offset": offset, "timeout": timeout, "limit": limit,
             "allowed_updates": ["message", "callback_query"],
         }, timeout=timeout + 15)
         if not isinstance(result, list):
@@ -1006,6 +1014,16 @@ class Daemon:
         # on the next poll cycle and the pinned card/activity are
         # cleared or refreshed instead of going stale indefinitely.
         self._last_seen_state: Optional[tuple] = None
+        # Owner updates found queued at startup and dropped unexecuted
+        # (see _drop_pending_with_retry). startup_reconcile turns a
+        # nonzero count into one ping; zero/unknown stays silent.
+        # Counts only, never message text.
+        self._dropped_messages = 0
+        self._dropped_taps = 0
+        self._dropped_floor = False   # count is a lower bound ("at least")
+        self._dropped_peek_known = False
+        self._dropped_owner_id: Optional[int] = None
+        self._dropped_chat_id: Optional[int] = None
         try:
             self._last_seen_state = self._state_snapshot(store.load())
         except Exception:
@@ -2003,11 +2021,40 @@ class Daemon:
             card, message_id, self.clock() + 3600,
             state.generation, watch.pane)
 
+    def _take_dropped_counts(self) -> tuple:
+        """Consume the startup dropped-owner counts exactly once, so
+        a second reconcile can never re-ping the same loss."""
+        taken = (self._dropped_messages, self._dropped_taps,
+                 self._dropped_floor, self._dropped_peek_known,
+                 self._dropped_owner_id, self._dropped_chat_id)
+        self._dropped_messages = 0
+        self._dropped_taps = 0
+        self._dropped_floor = False
+        self._dropped_peek_known = False
+        self._dropped_owner_id = None
+        self._dropped_chat_id = None
+        return taken
+
+    @staticmethod
+    def _dropped_sentence(messages: int, taps: int, floor: bool) -> str:
+        parts = []
+        if messages:
+            parts.append(f"{messages} message"
+                         + ("" if messages == 1 else "s"))
+        if taps:
+            parts.append(f"{taps} tap" + ("" if taps == 1 else "s"))
+        return ("It dropped " + ("at least " if floor else "")
+                + " and ".join(parts)
+                + " you sent while it was down - resend if needed.")
+
     def startup_reconcile(self) -> None:
         """After drop-pending at startup: resume the persisted watch
         silently (result/Keep-waiting card follows) and ping only on
-        real loss (lost/corrupt watch). Plain restarts never send a
-        Telegram message. Best-effort, never raises."""
+        real loss: a lost/corrupt watch, or owner messages/taps that
+        were queued while down and dropped unexecuted. Plain restarts
+        (empty queue, strangers only) never send a Telegram message.
+        Best-effort, never raises."""
+        dropped = self._take_dropped_counts()
         try:
             state = self.store.load()
         except Exception:
@@ -2039,8 +2086,15 @@ class Daemon:
         # overwritten by the status refresh below.
         self._process_status_retries()
         notice: Optional[str] = None
-        must_report = False  # lost/corrupt only: plain/resumed silent
+        must_report = False  # real loss only: plain/resumed silent
         resume_card_watch: Optional[AutoReplyWatch] = None
+        (d_messages, d_taps, d_floor, d_known,
+         d_owner, d_chat) = dropped
+        # Only ping the same owner/chat the dropped updates belonged
+        # to; an unpair/re-pair between peek and reconcile silences it.
+        dropped_total = (d_messages + d_taps
+                         if d_owner == state.owner_id
+                         and d_chat == state.chat_id else 0)
         if watch is not None and not corrupt:
             valid = (not state.paused
                      and state.owner_id == watch.owner_id
@@ -2060,9 +2114,7 @@ class Daemon:
                 must_report = True
                 notice = ("Relay restarted — previous watch was lost "
                           "(state changed while it was down); "
-                          "/capture to see the pane. Messages sent "
-                          "while it was down were dropped — resend "
-                          "if needed.")
+                          "/capture to see the pane.")
             self.audit.record_best_effort(
                 "auto_reply",
                 outcome="resumed" if valid else "lost_on_restart",
@@ -2071,10 +2123,25 @@ class Daemon:
             self._clear_persisted_watch()
             must_report = True
             notice = ("Relay restarted — previous watch record was "
-                      "corrupt and dropped; /capture to see the pane. "
-                      "Messages sent while it was down were dropped "
-                      "— resend if needed.")
-        # else: plain restart, no watch — silent by design.
+                      "corrupt and dropped; /capture to see the pane.")
+        # else: plain restart, no watch — silent unless owner
+        # updates were dropped, which is real loss and pings once.
+        if dropped_total:
+            sentence = self._dropped_sentence(d_messages, d_taps, d_floor)
+            notice = (f"{notice} {sentence}" if notice else
+                      "Relay restarted. " + sentence)
+            must_report = True
+            self.audit.record_best_effort(
+                "startup_dropped_updates",
+                outcome="owner_updates_dropped",
+                generation=state.generation, pane=state.pane,
+                count=dropped_total)
+        elif must_report and notice is not None and not d_known:
+            # Peek failed/never ran: queue contents unknown, so keep
+            # the generic resend hint on an already-pinging notice.
+            # A successful peek proving zero owner drops omits it.
+            notice += (" Messages sent while it was down were "
+                       "dropped — resend if needed.")
         if must_report and notice is not None:
             try:
                 self._reply(state.chat_id, notice)
@@ -2087,14 +2154,114 @@ class Daemon:
         # no ping.
         self._show_status(state, force=True)
 
+    def _peek_pending_owner_counts(self) -> Optional[tuple]:
+        """Count the paired owner's queued updates WITHOUT acking or
+        executing any of them, just before drop-pending discards the
+        queue. getUpdates offset=0 confirms nothing (Telegram acks an
+        update only when a later offset exceeds its update_id), and
+        nothing here is handled, so stale approvals still never run.
+
+        Returns (messages, taps, floor, owner_id, chat_id), where
+        floor means the Bot API 100-update cap was hit and the count
+        is a lower bound. Returns None on any failure (unpaired
+        returns zero counts without calling Telegram): the caller
+        falls back to the plain silent drop, never pinging on
+        uncertainty and never blocking startup. Strangers' queued
+        updates are not counted."""
+        try:
+            state = self.store.load()
+        except Exception:
+            return None
+        if not state.paired:
+            return (0, 0, False, None, None)
+        try:
+            updates = self.telegram.get_updates(0, 0)
+        except Exception as exc:  # unreachable, 401/409, fake gaps...
+            print("muse-tg: pending-queue peek failed "
+                  f"({type(exc).__name__}); dropping silently",
+                  file=sys.stderr)
+            return None
+        if not isinstance(updates, list):
+            return None
+        messages = taps = 0
+        seen_ids = set()
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+            update_id = update.get("update_id")
+            if isinstance(update_id, int) \
+                    and not isinstance(update_id, bool):
+                if update_id in seen_ids:
+                    continue
+                seen_ids.add(update_id)
+            message = update.get("message")
+            callback = update.get("callback_query")
+            if isinstance(message, dict):
+                if self._sender(message) == (state.owner_id,
+                                              state.chat_id):
+                    messages += 1
+            elif isinstance(callback, dict):
+                sender = callback.get("from")
+                cb_message = callback.get("message")
+                # Mirror _handle_callback's identity check exactly:
+                # owner in the paired private chat, non-bot,
+                # non-forwarded. Anything else would have been
+                # refused anyway, so it is not a loss worth a ping.
+                if isinstance(sender, dict) \
+                        and isinstance(cb_message, dict) \
+                        and self._sender({**cb_message,
+                                          "from": sender}) == \
+                        (state.owner_id, state.chat_id):
+                    taps += 1
+        return (messages, taps, len(updates) >= 100,
+                state.owner_id, state.chat_id)
+
     def _drop_pending_with_retry(self) -> None:
         """Drop queued updates at startup, retrying transient
         Telegram failures with backoff instead of exiting into a
-        supervisor crash loop. 401/409 stay fatal."""
+        supervisor crash loop. 401/409 stay fatal.
+
+        Each attempt peeks at the queue immediately before dropping
+        it (minimising the window where a just-arrived owner message
+        could be dropped uncounted; that residual window cannot be
+        closed without executing queued updates, which stays banned).
+        The best count seen is kept for startup_reconcile: a peek
+        that fails after an earlier successful one makes the count a
+        lower bound, as does hitting the 100-update peek cap."""
         backoff = 1.0
+        best: Optional[tuple] = None
+        floor = False
         while True:
+            peek = self._peek_pending_owner_counts()
+            if peek is not None:
+                if best is None or peek[3:] != best[3:]:
+                    # First peek, or pairing changed between attempts:
+                    # only the current owner's drops may ping them.
+                    best = peek
+                    floor = peek[2]
+                else:
+                    # Component-wise max across attempts: anything
+                    # seen queued during startup and not executed is
+                    # a loss, even if a later peek no longer shows it
+                    # (acked elsewhere / expired). Any disagreement
+                    # between peeks makes the count a lower bound.
+                    merged = (max(best[0], peek[0]),
+                              max(best[1], peek[1]),
+                              best[2] or peek[2], peek[3], peek[4])
+                    if merged[:2] != peek[:2]:
+                        floor = True
+                    best = merged
+                    floor = floor or peek[2]
+            elif best is not None:
+                floor = True  # later arrivals may be uncounted
             try:
                 self.telegram.delete_webhook_drop_pending()
+                if best is not None:
+                    (self._dropped_messages, self._dropped_taps,
+                     _cap, self._dropped_owner_id,
+                     self._dropped_chat_id) = best
+                    self._dropped_floor = floor
+                    self._dropped_peek_known = True
                 return
             except TelegramError as exc:
                 if exc.code in (401, 409):

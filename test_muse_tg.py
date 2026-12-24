@@ -26,7 +26,18 @@ class FakeTelegram:
         self.cards = []         # (chat_id, card, message_id)
         self.edits = []         # (chat_id, message_id, card)
         self.pins = []
+        self.pending_updates = []   # queued while the daemon was down
+        self.get_updates_calls = []  # (offset, timeout)
+        self.drop_pending_calls = 0
         self._next_message_id = 1000
+
+    def get_updates(self, offset, timeout=30):
+        self.get_updates_calls.append((offset, timeout))
+        return list(self.pending_updates)
+
+    def delete_webhook_drop_pending(self):
+        self.drop_pending_calls += 1
+        self.pending_updates = []
 
     def send_message(self, chat_id, text, buttons=None, **kwargs):
         self.messages.append((chat_id, text, buttons))
@@ -73,17 +84,23 @@ class Harness:
                              self.bridge, clock=lambda: self.clock[0])
         self.next_id = 1
 
-    def msg(self, text, user=OWNER, chat=CHAT, chat_type="private",
-            date=None, **extra):
+    def make_msg(self, text, user=OWNER, chat=CHAT, chat_type="private",
+                 date=None, **extra):
         message = {"message_id": self.next_id, "date": NOW if date is None else date,
                    "chat": {"id": chat, "type": chat_type},
                    "from": {"id": user, "is_bot": False}, "text": text}
         message.update(extra)
         update = {"update_id": self.next_id, "message": message}
         self.next_id += 1
-        return self.daemon.handle_update(update)
+        return update
 
-    def tap(self, data, user=OWNER, chat=CHAT):
+    def msg(self, text, user=OWNER, chat=CHAT, chat_type="private",
+            date=None, **extra):
+        return self.daemon.handle_update(
+            self.make_msg(text, user=user, chat=chat,
+                          chat_type=chat_type, date=date, **extra))
+
+    def make_tap(self, data, user=OWNER, chat=CHAT):
         update = {"update_id": self.next_id, "callback_query": {
             "id": f"cb{self.next_id}", "from": {"id": user, "is_bot": False},
             "data": data,
@@ -91,7 +108,11 @@ class Harness:
                         "chat": {"id": chat, "type": "private"},
                         "from": {"id": 555, "is_bot": True}}}}
         self.next_id += 1
-        return self.daemon.handle_update(update)
+        return update
+
+    def tap(self, data, user=OWNER, chat=CHAT):
+        return self.daemon.handle_update(
+            self.make_tap(data, user=user, chat=chat))
 
     def pending_buttons(self):
         return self.telegram.messages[-1][2]
@@ -934,6 +955,164 @@ class RestartWatchTest(unittest.TestCase):
         raw.pop("last_startup_notice_at", None)
         (h.home / "state.json").write_text(json.dumps(raw))
         self.assertEqual(h.store.load().last_startup_notice_at, 0.0)
+
+
+class DroppedMessagePingTest(unittest.TestCase):
+    """Restart pings only when the owner's own queued updates were
+    dropped unexecuted; empty/stranger queues stay silent."""
+
+    def _startup(self, h):
+        h.daemon._drop_pending_with_retry()
+        h.daemon.startup_reconcile()
+        return [m for m in h.telegram.messages if "dropped" in m[1]]
+
+    def test_owner_message_pending_pings_once_with_count(self):
+        h = Harness()
+        h.telegram.pending_updates = [h.make_msg("SECRET-TEXT")]
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertEqual(pings[0][0], CHAT)
+        self.assertIn("dropped 1 message you sent while it was down",
+                      pings[0][1])
+        self.assertNotIn("SECRET-TEXT", pings[0][1])
+        # Peek acked nothing: offset 0, no long-poll; queue dropped.
+        self.assertEqual(h.telegram.get_updates_calls, [(0, 0)])
+        self.assertEqual(h.telegram.pending_updates, [])
+        self.assertEqual(h.telegram.drop_pending_calls, 1)
+        audit_raw = (h.home / "audit.jsonl").read_text()
+        self.assertIn('"startup_dropped_updates"', audit_raw)
+        self.assertIn('"count": 1', audit_raw)
+        self.assertNotIn("SECRET-TEXT", audit_raw)
+        # Reconcile again: the same loss never re-pings.
+        h.daemon.startup_reconcile()
+        self.assertEqual(
+            len([m for m in h.telegram.messages if "dropped" in m[1]]), 1)
+
+    def test_multiple_owner_messages_and_tap_counted(self):
+        h = Harness()
+        h.telegram.pending_updates = [
+            h.make_msg("one"), h.make_msg("two"), h.make_msg("three"),
+            h.make_tap("a:nonce"),
+            h.make_msg("stranger", user=STRANGER, chat=333),
+            h.make_tap("a:nonce", user=STRANGER, chat=333),
+            h.make_msg("group", chat=-100, chat_type="group"),
+            h.make_msg("forwarded", forward_origin={"type": "user"}),
+        ]
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertIn("dropped 3 messages and 1 tap you sent", pings[0][1])
+
+    def test_owner_tap_only_pings(self):
+        h = Harness()
+        h.telegram.pending_updates = [h.make_tap("a:nonce")]
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertIn("dropped 1 tap you sent", pings[0][1])
+
+    def test_stranger_only_pending_silent(self):
+        h = Harness()
+        h.telegram.pending_updates = [
+            h.make_msg("hi", user=STRANGER, chat=333),
+            h.make_tap("a:nonce", user=STRANGER, chat=333),
+        ]
+        self.assertEqual(self._startup(h), [])
+        self.assertEqual(h.telegram.pending_updates, [])
+
+    def test_empty_queue_silent(self):
+        h = Harness()
+        self.assertEqual(self._startup(h), [])
+        self.assertFalse(any("Relay restarted" in m[1]
+                             for m in h.telegram.messages))
+
+    def test_unpaired_pending_silent_and_not_peeked(self):
+        h = Harness(paired=False, paused=True)
+        h.telegram.pending_updates = [h.make_msg("hello")]
+        self.assertEqual(self._startup(h), [])
+        self.assertEqual(h.telegram.get_updates_calls, [])
+        self.assertEqual(h.telegram.pending_updates, [])
+
+    def test_peek_failure_still_drops_and_stays_silent(self):
+        h = Harness()
+        h.telegram.pending_updates = [h.make_msg("hello")]
+        def boom(offset, timeout=30):
+            raise MuseTGError("Telegram getUpdates unreachable")
+        h.telegram.get_updates = boom
+        self.assertEqual(self._startup(h), [])
+        self.assertEqual(h.telegram.drop_pending_calls, 1)
+        self.assertEqual(h.telegram.pending_updates, [])
+
+    def test_peek_cap_words_count_as_lower_bound(self):
+        h = Harness()
+        h.telegram.pending_updates = (
+            [h.make_msg("one"), h.make_msg("two")]
+            + [h.make_msg("spam", user=STRANGER, chat=333)
+               for _ in range(98)])
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertIn("dropped at least 2 messages", pings[0][1])
+
+    def test_queued_updates_never_executed(self):
+        h = Harness()
+        h.telegram.pending_updates = [
+            h.make_msg("rm -rf /"), h.make_tap("a:whatever")]
+        self._startup(h)
+        self.assertEqual(h.bridge.sent, [])
+        self.assertIsNone(h.daemon.pending)
+        self.assertFalse(any("Type into" in m[1]
+                             for m in h.telegram.messages))
+
+    def test_drop_retry_recounts_arrivals_between_attempts(self):
+        h = Harness()
+        h.telegram.pending_updates = [h.make_msg("one")]
+        real_drop = h.telegram.delete_webhook_drop_pending
+        attempts = []
+        def flaky_drop():
+            attempts.append(1)
+            if len(attempts) == 1:
+                # Owner sends another message during the retry window.
+                h.telegram.pending_updates.append(h.make_msg("two"))
+                raise MuseTGError("Telegram deleteWebhook unreachable")
+            real_drop()
+        h.telegram.delete_webhook_drop_pending = flaky_drop
+        h.daemon.sleeper = lambda delay: None
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertIn("dropped 2 messages", pings[0][1])
+        self.assertNotIn("at least", pings[0][1])
+
+    def test_owner_change_between_peek_and_reconcile_silent(self):
+        h = Harness()
+        h.telegram.pending_updates = [h.make_msg("hello")]
+        h.daemon._drop_pending_with_retry()
+        state = h.state()
+        state.owner_id, state.chat_id = 444, 555
+        state.bump()
+        h.store.save(state)
+        h.daemon.startup_reconcile()
+        self.assertFalse(any("dropped" in m[1]
+                             for m in h.telegram.messages))
+
+    def test_watch_lost_and_dropped_message_single_ping(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        state = h.state()
+        state.paused = True
+        state.bump()  # watch invalidated while relay down
+        h.store.save(state)
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        h.telegram.pending_updates = [h.make_msg("hello")]
+        before = len(h.telegram.messages)
+        pings = self._startup(h)
+        self.assertEqual(len(pings), 1)
+        self.assertIn("watch was lost", pings[0][1])
+        self.assertIn("dropped 1 message", pings[0][1])
+        restarts = [m for m in h.telegram.messages[before:]
+                    if "Relay restarted" in m[1]]
+        self.assertEqual(len(restarts), 1)
 
 
 class StatusDetailTest(unittest.TestCase):
