@@ -854,9 +854,11 @@ class RestartWatchTest(unittest.TestCase):
         raw = (h.home / "watch.json").read_text()
         self.assertNotIn("run review", raw)  # no message/pane text
         daemon = self._restart(h)
+        before = len(h.telegram.messages)
         daemon.startup_reconcile()
-        self.assertIn("watch resumed", h.telegram.last_text)
-        self.assertIn("dropped", h.telegram.last_text)
+        # Resumed watch is silent: no restart ping, result follows.
+        self.assertFalse(any("Relay restarted" in m[1]
+                             for m in h.telegram.messages[before:]))
         self.assertIsNotNone(daemon._auto_reply)
         h.bridge.screen = "Grade: B+ fix-first\nPS C:\\scratch> "
         for _ in range(2):
@@ -885,16 +887,24 @@ class RestartWatchTest(unittest.TestCase):
         self.assertIn("corrupt", h.telegram.last_text)
         self.assertFalse((h.home / "watch.json").exists())
 
-    def test_startup_notice_throttled(self):
+    def test_plain_restart_never_pings(self):
         h = Harness()
-        h.daemon.startup_reconcile()
-        self.assertIn("Relay restarted", h.telegram.last_text)
-        count = len(h.telegram.messages)
-        h.daemon.startup_reconcile()
-        self.assertEqual(len(h.telegram.messages), count)
-        h.clock[0] += muse_tg.STARTUP_NOTICE_MIN_INTERVAL + 1
-        h.daemon.startup_reconcile()
-        self.assertEqual(len(h.telegram.messages), count + 1)
+        for advance in (0, 600, 6 * 3600, 7 * 24 * 3600):
+            h.clock[0] += advance
+            h.daemon.startup_reconcile()
+            self.assertFalse(any("Relay restarted" in m[1]
+                                 for m in h.telegram.messages))
+
+    def test_lost_watch_notice_still_pings(self):
+        h = self._watching()
+        h.daemon.startup_reconcile()  # resumed silently
+        state = h.state()
+        state.paused = True
+        state.bump()
+        h.store.save(state)
+        daemon = self._restart(h)
+        daemon.startup_reconcile()
+        self.assertIn("watch was lost", h.telegram.last_text)
 
     def test_drop_pending_retries_transient_failure(self):
         h = Harness()
@@ -1978,8 +1988,11 @@ class ReviewFixDaemonTest(unittest.TestCase):
         daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
                         clock=lambda: h.clock[0])
         h.daemon = daemon
+        before = len(h.telegram.messages)
         daemon.startup_reconcile()
-        self.assertIn("fresh Keep waiting", h.telegram.messages[-2][1])
+        # No plain restart notice before the fresh card.
+        self.assertFalse(any("Relay restarted" in m[1]
+                             for m in h.telegram.messages[before:]))
         card = h.telegram.cards[-1][1]
         self.assertIn("Still working", card.text)
         keep = [b for row in card.buttons for b in row
@@ -1992,19 +2005,19 @@ class ReviewFixDaemonTest(unittest.TestCase):
             daemon._poll_auto_reply()
         self.assertIn("Done", h.telegram.last_text)
 
-    def test_lost_watch_reported_despite_notice_throttle(self):
+    def test_lost_watch_reported_after_silent_resume(self):
         h = Harness()
         h.bridge.screen = "PS C:\\scratch> "
         h.msg("opencode.cmd run review")
         h.approve()
-        h.daemon.startup_reconcile()  # sets throttle timestamp
+        h.daemon.startup_reconcile()  # resumed silently
         state = h.state()
         state.paused = True
         state.bump()
         h.store.save(state)
         daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
                         clock=lambda: h.clock[0])
-        daemon.startup_reconcile()  # same clock: inside throttle
+        daemon.startup_reconcile()  # real loss still pings
         self.assertIn("watch was lost", h.telegram.last_text)
 
     def test_finished_while_down_is_done_not_still_working(self):

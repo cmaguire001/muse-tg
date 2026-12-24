@@ -81,7 +81,6 @@ REFUSED_AUDIT_MIN_INTERVAL = 60.0  # stranger spam must not fill the disk
 AUTO_REPLY_POLL_SECONDS = 10.0     # capture poll while watching a send
 AUTO_REPLY_TIMEOUT_SECONDS = 600.0  # then one honest still-working card
 AUTO_REPLY_STABLE_POLLS = 2        # same screen twice before firing
-STARTUP_NOTICE_MIN_INTERVAL = 300.0  # crash-loop must not spam notices
 FOREGROUND_CAPTURE_MIN_INTERVAL = 5.0  # status refresh capture throttle
 TRANSCRIPT_MAX_LINES = 400         # stitched watch transcript cap
 TRANSCRIPT_MAX_CHARS = 30000
@@ -197,7 +196,7 @@ class State:
     # pane text; preserved across restart/re-pair until the clear
     # edit succeeds, so a failed edit cannot strand pane text.
     pending_status_clears: list = field(default_factory=list)
-    last_startup_notice_at: float = 0.0  # restart-notice throttle
+    last_startup_notice_at: float = 0.0  # legacy, kept for state compat
     _base_generation: Optional[int] = field(default=None, repr=False)
 
     @property
@@ -2005,10 +2004,10 @@ class Daemon:
             state.generation, watch.pane)
 
     def startup_reconcile(self) -> None:
-        """After drop-pending at startup: resume/report the persisted
-        watch and tell the owner queued messages were dropped, so
-        silence is never ambiguous. Best-effort, never raises, and
-        notice-throttled so a crash loop cannot spam."""
+        """After drop-pending at startup: resume the persisted watch
+        silently (result/Keep-waiting card follows) and ping only on
+        real loss (lost/corrupt watch). Plain restarts never send a
+        Telegram message. Best-effort, never raises."""
         try:
             state = self.store.load()
         except Exception:
@@ -2040,7 +2039,7 @@ class Daemon:
         # overwritten by the status refresh below.
         self._process_status_retries()
         notice: Optional[str] = None
-        must_report = False  # lost/corrupt: never throttled away
+        must_report = False  # lost/corrupt only: plain/resumed silent
         resume_card_watch: Optional[AutoReplyWatch] = None
         if watch is not None and not corrupt:
             valid = (not state.paused
@@ -2051,16 +2050,11 @@ class Daemon:
             if valid and resume:
                 self._auto_reply_resume = watch
                 resume_card_watch = watch
-                notice = ("Relay restarted. Previous watch had timed "
-                          "out; a fresh Keep waiting card follows. "
-                          "Messages sent while it was down were "
-                          "dropped — resend if needed.")
+                # Silent: fresh Keep-waiting card is the signal.
             elif valid:
                 self._auto_reply = watch
-                notice = (f"Relay restarted — watch resumed (started "
-                          f"{self._hhmm(watch.started)}); result card "
-                          "will follow. Messages sent while it was "
-                          "down were dropped — resend if needed.")
+                # Silent: result card will follow; pinned status
+                # refresh below shows the resumed watch.
             else:
                 self._clear_persisted_watch()
                 must_report = True
@@ -2080,30 +2074,17 @@ class Daemon:
                       "corrupt and dropped; /capture to see the pane. "
                       "Messages sent while it was down were dropped "
                       "— resend if needed.")
-        else:
-            notice = ("Relay restarted. Messages sent while it was "
-                      "down were dropped — resend if needed.")
-        now = self.clock()
-        if not must_report and now - state.last_startup_notice_at \
-                < STARTUP_NOTICE_MIN_INTERVAL:
-            # Crash-loop throttle (watch already resumed above).
-            # Still refresh the pinned card: a pre-restart card may
-            # carry an activity line this process no longer holds.
-            self._show_status(state, force=True)
-            return
-        try:
-            self._reply(state.chat_id, notice)
-        except Exception:
-            return
+        # else: plain restart, no watch — silent by design.
+        if must_report and notice is not None:
+            try:
+                self._reply(state.chat_id, notice)
+            except Exception:
+                pass  # still refresh status / resume card below
         if resume_card_watch is not None:
             self._send_resume_card(state, resume_card_watch)
-        try:
-            fresh = self.store.load()
-            fresh.last_startup_notice_at = now
-            self.store.save(fresh)
-            state = fresh
-        except Exception:
-            pass
+        # Refresh pinned card: a pre-restart card may carry an
+        # activity line this process no longer holds. Edit-in-place,
+        # no ping.
         self._show_status(state, force=True)
 
     def _drop_pending_with_retry(self) -> None:
