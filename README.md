@@ -28,12 +28,22 @@ daemon.** No topics, no multi-agent queue, no service install.
 
 1. You message the bot any text, e.g. `y` or a prompt for your agent.
 2. The bot replies with an approval card: the exact text, a
-   display-only supervisor verdict (🟢/🟡/🔴, never gates typing), and
-   **Approve / Deny / Edit** buttons. Nothing has been typed yet.
-   Edit discards the pending text; your next message becomes a fresh
-   approval — the payload is never mutated in place.
-3. Approve types it into the pane through muse-rex-bridge (which
-   re-validates the target and text and writes its own audit entry).
+   display-only supervisor verdict (🟢/🟡/🔴, never gates typing), the
+   pane **foreground** (shell prompt / agent UI / unknown), and
+   **Approve / Deny / Edit** buttons — the Approve button names the
+   destination ("send to PowerShell" vs "send to agent"). Nothing
+   has been typed yet. Edit discards the pending text; your next
+   message becomes a fresh approval — the payload is never mutated
+   in place.
+3. Approve re-captures the pane and types through muse-rex-bridge
+   (which re-validates the target and text and writes its own audit
+   entry). Destination guard: prose headed for a shell prompt, a
+   foreground that changed to a shell since the preview, and an
+   unknown foreground (including capture failure) do **not** type on
+   Approve — they arm a warning and need a second explicit
+   **Send anyway** tap naming that destination. An intentional shell
+   command (e.g. `opencode.cmd run ...`) into a shell the card
+   already named, and any text into an agent UI, types in one tap.
    The card edits in place to its terminal state. Deny, expiry
    (5 min), pause, unpair, kill, pane change, or daemon restart all
    discard the pending approval.
@@ -42,8 +52,19 @@ daemon.** No topics, no multi-agent queue, no service install.
    baseline and be stable twice) and pushes ONE result card
    unprompted — done (shell prompt returned), waiting ([y/n]/menu),
    error, or still-working after 10 minutes (Keep waiting resumes).
-   Pause/kill/unpair/a new message cancels the watch. No passive
-   mirroring beyond this single post-send watch.
+   Pause/kill/unpair/a new message cancels the watch. The watch is
+   persisted in `watch.json` with no pane/message text (pane label, owner/chat ids, hashes, timestamps): a daemon/relay
+   restart resumes it (a timed-out watch gets a fresh Keep waiting
+   card) or reports it lost — lost/corrupt reports are never
+   throttled away — and startup reports that messages queued while
+   offline were dropped (generic restart notice throttled so a
+   crash loop cannot spam). A watch that finished while the relay
+   was down fires Done on the first poll after restart, not Still
+   working. Periodic captures are stitched into a
+   memory-only transcript before lines scroll off, so a long
+   review's grade/blockers survive in the summary and raw tail;
+   gaps/truncation are labelled, never silent. No passive mirroring
+   beyond this single post-send watch.
 5. Waiting-answer buttons: a waiting card whose prompt is a [y/n]
    question or a numbered menu at the screen tail carries tappable
    choices (Yes/No, or `1 · label` rows). The tap is the approval
@@ -58,12 +79,18 @@ daemon.** No topics, no multi-agent queue, no service install.
    no buttons; type + approve manually instead.
 
 A pinned status card (created on pair or `/status`, edited in place)
-shows pane/pause state with Tail/Pause/Resume/Refresh buttons bound
-to the state generation they were rendered for — a tap from a card
-rendered before a pause/resume/unpair/pane change is stale and does
-nothing but refresh the card. Unpair/kill stay typed commands, never
-one-tap buttons. `/capture`
-returns a summary card with a Raw tail toggle (screen, not scrollback).
+shows pane/pause state plus agent state (thinking since when / idle
+/ last result), watch state, and foreground, with
+Tail/Pause/Resume/Refresh buttons bound to the state generation they
+were rendered for — a tap from a card rendered before a
+pause/resume/unpair/pane change is stale and does nothing but
+refresh the card. `/status` also replies in chat with the same
+fields (the pinned card edits in place and is easy to miss).
+Unpair/kill stay typed commands, never one-tap buttons. `/capture`
+returns a summary card with a Raw tail toggle (screen, not
+scrollback) and is always labelled "last screen only — earlier
+output may have scrolled off"; long raw output pages with
+Prev/Next instead of being truncated away.
 
 Commands: `/status`, `/capture` (pane screen, sanitized), `/pause`,
 `/resume`, `/kill` (stop daemon, stay paused), `/unpair yes`, `/help`.
@@ -91,7 +118,7 @@ Then in Telegram, send `/start <code>` to your bot, then `/status`,
 `/capture` again). First test against a scratch pane, not real work.
 
 State lives in `~/.muse-tg/` (`state.json`, `audit.jsonl`,
-`token.dpapi`). The token blob is Windows DPAPI-encrypted for your
+`token.dpapi`, plus `watch.json` (no pane/message text) while a watch is live). The token blob is Windows DPAPI-encrypted for your
 Windows user; copying it elsewhere does not decrypt it. On
 non-Windows there is no token storage: `muse-tg run --token-prompt`
 keeps it in memory for that run only.
@@ -141,20 +168,27 @@ and leaves it paused.
 - **Refusals mirror and extend the bridge:** empty, multiline,
   control-character, tab (tab-completion would alter the approved
   text), Unicode format/bidi characters (preview spoofing),
-  trailing backslash/backtick (line-continuation), flag-like, and
-  over-1500-char text are refused (the cap keeps the approval preview
-  exact). A failed/uncertain send is never blind-retried; the bot
+  trailing backslash/backtick (line-continuation), flag-like,
+  over-1500-char text, and text whose HTML-escaped form cannot fit
+  the approval card are refused (the preview always shows the
+  exact text, foreground warning included). A failed/uncertain send is never blind-retried; the bot
   tells you to `/capture` first. Approval binds the pane *target*:
   pin a session_id, because a label can be reused by a recreated
   session, focus can move inside a session, and pane context can
-  change between preview and Approve — `/capture` before approving
+  change between preview and Approve — the destination guard above
+  re-captures foreground at Approve and requires an override tap
+  for prose-to-shell, changed-to-shell, and unknown foregrounds,
+  but classification is heuristic: `/capture` before approving
   anything consequential.
 - **Audit:** hash-only JSONL in `~/.muse-tg/audit.jsonl` plus the
   bridge's own send audit. No message or pane text is ever logged.
-  Sends, captures, and auto-reply result cards fail closed if the
-  audit log is not writable (the card is suppressed, not sent
-  unaudited). `audit.jsonl` is still sensitive-ish local data: it
-  holds pane labels and hashes of short texts.
+  Typing, `/capture`, auto-reply result cards, and raw-tail reveals
+  fail closed if the audit log is not writable (nothing typed /
+  card suppressed, never sent unaudited). Internal foreground and
+  status captures disclose only derived labels (shell/agent/watch
+  state) and audit best-effort so `/status` still answers.
+  `audit.jsonl` is still sensitive-ish local data: it holds pane
+  labels and hashes of short texts.
 - **Token:** hidden prompt only, DPAPI blob at rest, never in argv /
   env / plaintext / logs / errors. `login` verifies via `getMe` that
   the token belongs to the expected bot before storing it; `run`
@@ -172,10 +206,15 @@ and leaves it paused.
 - One pane, chosen locally. Switching panes is a local command, by
   design — Telegram cannot retarget typing.
 - No passive mirroring/streaming: the bot speaks on `/capture`,
-  approval previews, and the single auto-reply card after an
-  approved send. Classification is screen heuristics (prompt =
-  done, [y/n] = waiting); ambiguous output times out honestly
-  instead of claiming completion.
+  approval previews, the single auto-reply card after an approved
+  send, and a throttled restart notice. Classification is screen
+  heuristics (prompt = done, [y/n] = waiting, shell prompt at the
+  tail = shell foreground); ambiguous output times out / warns
+  honestly instead of claiming completion or assuming an agent.
+- Capture is a screen, not scrollback. The watch transcript
+  stitches 10s polls, so output that scrolls a full screen between
+  polls is still lost — it is labelled as a gap, and `/capture` on
+  a full screen is labelled last-screen-only.
 - DPAPI storage and the real Rex/Telegram path need a first live run
   on the Windows PC; the test suite is fully offline (fake Telegram,
   fake bridge, fake clock).
@@ -193,14 +232,17 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-105 offline tests: pairing window/attempts/expiry, owner-only silence,
+149 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
 corrupt-state fail-closed, hash-only audit (incl. auto-reply
 fail-closed), no-plaintext token store, token never in errors,
 approval/result/status cards, auto-reply watch, smarter summary,
-waiting-answer buttons, stale status-button generation binding.
+waiting-answer buttons, stale status-button generation binding,
+shell-foreground guard + override, watch persistence/restart
+reconciliation, status thinking/watch/foreground detail, capture
+truncation labelling, transcript stitching, raw-tail paging.
 
 ## License
 

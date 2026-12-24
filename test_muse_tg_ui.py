@@ -120,7 +120,8 @@ class Slice2ApprovalCardTest(unittest.TestCase):
         self.assertIn('echo "&lt;b&gt;hi&lt;/b&gt;" &amp; bye', card.text)
         self.assertNotIn("<b>hi</b>", card.text)
         labels = [b[0] for b in card.buttons[0]]
-        self.assertEqual(labels, ["✅ Approve", "🚫 Deny", "✏️ Edit"])
+        self.assertEqual(labels, ["⚠️ Approve — foreground unknown",
+                                  "🚫 Deny", "✏️ Edit"])
         self.assertTrue(card.notify)
         # callback data is opaque nonce only, no payload leak
         for _, data in card.buttons[0]:
@@ -426,3 +427,161 @@ class WaitingChoiceTest(unittest.TestCase):
         # Raw toggle must not resurrect answer buttons.
         flat = [b for row in card.toggle_raw().buttons for b in row]
         self.assertFalse(any(d.startswith("ans:") for _l, d in flat))
+
+
+class ForegroundTest(unittest.TestCase):
+    def test_shell_prompts(self):
+        from muse_tg_ui import classify_foreground
+        cases = [
+            ("output\nPS C:\\scratch> ", "shell", "PowerShell"),
+            ("output\nC:\\scratch> ", "shell", "cmd"),
+            ("output\nchris@pc:~/dev$ ", "shell", "shell"),
+            ("output\n(venv) PS C:\\x> ", "shell", "PowerShell"),
+        ]
+        for screen, kind, label in cases:
+            info = classify_foreground(screen)
+            self.assertEqual((info.kind, info.label), (kind, label), screen)
+
+    def test_agent_and_unknown(self):
+        from muse_tg_ui import classify_foreground
+        self.assertEqual(classify_foreground("Fix? [y/n]").kind, "agent")
+        self.assertEqual(classify_foreground("done\n❯").kind, "agent")
+        self.assertEqual(
+            classify_foreground("some output\nmore output").kind,
+            "unknown")
+        self.assertEqual(classify_foreground("").kind, "unknown")
+
+    def test_shell_quote_mid_screen_agent_tail_is_agent(self):
+        # Negative control: PS prompt quoted in agent output must not
+        # trigger the shell guard when the agent UI is foreground.
+        from muse_tg_ui import classify_foreground
+        screen = ("review mentions PS C:\\scratch> as an example\n"
+                   "Grade: B+ fix-first\n❯")
+        self.assertEqual(classify_foreground(screen).kind, "agent")
+
+    def test_shell_command_shape_prose_does_not_match(self):
+        from muse_tg_ui import looks_like_shell_command
+        for text in ["opencode.cmd run \"review\"", "git status",
+                     "Get-ChildItem", "./script.sh", "python -m unittest"]:
+            self.assertTrue(looks_like_shell_command(text), text)
+        for text in ["Review DEEPSEEK-PACKET.md and grade it",
+                     "Fix the failing tests", "run review",
+                     "Update the README please", "y",
+                     "Echo the finding back to me",
+                     "Git status is clean, explain why"]:
+            self.assertFalse(looks_like_shell_command(text), text)
+
+
+class StitchTest(unittest.TestCase):
+    def test_scroll_overlap_stitches(self):
+        from muse_tg_ui import stitch_lines
+        existing = [f"line {i}" for i in range(1, 21)]
+        new = [f"line {i}" for i in range(15, 36)]
+        lines, gap = stitch_lines(existing, new)
+        self.assertFalse(gap)
+        self.assertEqual(lines, [f"line {i}" for i in range(1, 36)])
+
+    def test_fast_scroll_marks_gap(self):
+        from muse_tg_ui import stitch_lines
+        lines, gap = stitch_lines(["a", "b"], ["x", "y"])
+        self.assertTrue(gap)
+        self.assertIn("scrolled between captures", "\n".join(lines))
+
+    def test_redraw_status_line_tolerated(self):
+        from muse_tg_ui import stitch_lines
+        lines, gap = stitch_lines(
+            ["finding one", "status: working"],
+            ["finding one", "finding two", "status: done"])
+        self.assertFalse(gap)
+        self.assertIn("finding two", lines)
+
+    def test_same_screen_no_duplicate(self):
+        from muse_tg_ui import stitch_lines
+        lines, gap = stitch_lines(["a", "b"], ["a", "b"])
+        self.assertEqual(lines, ["a", "b"])
+        self.assertFalse(gap)
+
+
+class ResultPagingTest(unittest.TestCase):
+    def test_long_raw_pages_instead_of_truncating(self):
+        raw = "\n".join(f"finding {i} " + "x" * 100 for i in range(60))
+        card = ResultCard(pane_label="s", agent_label="a", outcome="done",
+                          duration_label="1s", duration_seconds=1,
+                          summary_source="Grade: B+ fix-first. Ship call: fix.",
+                          raw_tail_text=raw, raw_lines=60, raw_shown=True,
+                          truncation_note="Last screen only.")
+        pages = card.raw_pages()
+        self.assertGreater(len(pages), 1)
+        text = card.render().text
+        self.assertLessEqual(len(text), 4096)
+        self.assertIn("page 1/", text)
+        self.assertIn("Last screen only.", text)
+        self.assertIn("B+", text)  # grade surfaced in summary
+        card.raw_next()
+        self.assertIn("page 2/", card.render().text)
+        card.raw_prev()
+        self.assertIn("page 1/", card.render().text)
+        labels = [b[0] for row in card.render().buttons for b in row]
+        self.assertIn("Next ➡️", labels)
+
+    def test_status_detail_lines_rendered_escaped(self):
+        card = render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.WORKING,
+            updated_label="12:00 UTC", generation=3,
+            detail_lines=("Agent: thinking <b>now</b>",
+                          "Foreground: PowerShell"))
+        self.assertIn("Agent: thinking &lt;b&gt;now&lt;/b&gt;", card.text)
+        self.assertIn("Foreground: PowerShell", card.text)
+
+
+class ReviewFixUITest(unittest.TestCase):
+    def test_partial_shell_input_is_shell_not_agent(self):
+        from muse_tg_ui import classify_foreground
+        for screen in ["PS C:\\scratch> opencode",
+                       "chris@pc:~/dev$ codex",
+                       "output mentioning opencode\nthinking...",
+                       "some output\n>"]:
+            self.assertNotEqual(classify_foreground(screen).kind,
+                                "agent", screen)
+        self.assertEqual(
+            classify_foreground("PS C:\\scratch> opencode").kind,
+            "shell")
+
+    def test_shell_command_prose_starters_rejected(self):
+        from muse_tg_ui import looks_like_shell_command
+        for text in ["make sure the tests pass", "go review this",
+                     "type the answer", "echo the finding",
+                     "git status is clean, explain why",
+                     "something.exe is broken, fix it",
+                     "/compact"]:
+            self.assertFalse(looks_like_shell_command(text), text)
+        for text in ["git status", "opencode.cmd run \"grade\"",
+                     "tool.exe --help", "/usr/bin/tool --check"]:
+            self.assertTrue(looks_like_shell_command(text), text)
+
+    def test_escape_heavy_approval_card_fits_no_duplication(self):
+        card = ApprovalCard(payload="&" * 1500, pane_label="s",
+                            expires_label="5m",
+                            verdict=rule_based_verdict("x"))
+        text = card.render().text
+        self.assertLessEqual(len(text), 4096)
+        self.assertIn("chars omitted", text)
+        self.assertIn("Foreground:", text)
+
+    def test_stitch_repeated_anchor_uses_context(self):
+        from muse_tg_ui import stitch_lines
+        existing = ["}", "sep", "}"]
+        new = ["}", "new1", "}", "sep", "}", "new2"]
+        lines, gap = stitch_lines(existing, new)
+        self.assertFalse(gap)
+        self.assertEqual(lines, ["}", "sep", "}", "new2"])
+
+    def test_grade_heading_surfaces_in_summary(self):
+        out = extract_summary("## Grade: B+ fix-first\n- a finding here.",
+                              agent_label="DeepSeek")
+        self.assertIn("B+", out)
+
+    def test_historical_yn_above_shell_prompt_is_done(self):
+        from muse_tg_ui import classify_pane
+        self.assertEqual(
+            classify_pane("Overwrite? [y/n]\ny\nPS C:\\x> "), "done")

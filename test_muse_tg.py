@@ -559,7 +559,7 @@ if __name__ == "__main__":
 class AutoReplyTest(unittest.TestCase):
     def _approve(self, h, baseline="PS C:\\scratch> "):
         h.bridge.screen = baseline
-        h.msg("run review")
+        h.msg("opencode.cmd run review")
         h.approve()
         return h
 
@@ -639,7 +639,7 @@ class WaitingAnswerTest(unittest.TestCase):
     def _waiting(self, screen="Overwrite file? [y/n]\n"):
         h = Harness()
         h.bridge.screen = "PS C:\\scratch> "
-        h.msg("run it")
+        h.msg("opencode.cmd run it")
         h.approve()
         h.bridge.sent.clear()
         h.bridge.screen = screen
@@ -743,3 +743,398 @@ class WaitingAnswerTest(unittest.TestCase):
         h.bridge.capture = boom
         h.tap(data)
         self.assertEqual(h.bridge.sent, [])
+
+
+class ShellForegroundGuardTest(unittest.TestCase):
+    def test_prose_to_shell_blocked_then_override_sends(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("Review the packet and grade it")
+        self.assertIn("Foreground: PowerShell", h.telegram.last_text)
+        self.assertIn("send to PowerShell",
+                      h.pending_buttons()[0][0])
+        h.approve()
+        self.assertEqual(h.bridge.sent, [])  # nothing typed yet
+        self.assertIn("Nothing typed yet", h.telegram.last_text)
+        override = h.pending_buttons()[0][1]
+        self.assertTrue(override.startswith("o:"))
+        h.tap(override)
+        self.assertEqual(
+            h.bridge.sent,
+            [("chris-pc", "Review the packet and grade it")])
+        h.tap(override)  # single-use
+        self.assertEqual(len(h.bridge.sent), 1)
+
+    def test_deny_on_override_warning_types_nothing(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("Review the packet")
+        h.approve()
+        h.tap(h.pending_buttons()[1][1])  # Deny on warning
+        self.assertEqual(h.bridge.sent, [])
+        self.assertIsNone(h.daemon.pending)
+
+    def test_override_without_warning_never_sends(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        forged = "o:" + h.pending_buttons()[0][1].split(":", 1)[1]
+        h.tap(forged)
+        self.assertEqual(h.bridge.sent, [])
+        h.approve()  # pending not consumed by forged override
+        self.assertEqual(len(h.bridge.sent), 1)
+
+    def test_shell_command_one_tap_when_card_named_shell(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run \"grade it\"")
+        h.approve()
+        self.assertEqual(len(h.bridge.sent), 1)
+
+    def test_agent_prose_one_tap(self):
+        h = Harness()  # MockBridge screen ends in agent [y/n]
+        h.msg("Review the packet and grade it")
+        self.assertIn("Foreground: agent UI", h.telegram.last_text)
+        h.approve()
+        self.assertEqual(len(h.bridge.sent), 1)
+
+    def test_foreground_change_to_shell_blocked(self):
+        h = Harness()
+        h.msg("Review the packet")  # agent foreground at preview
+        h.bridge.screen = "PS C:\\scratch> "  # agent exited meanwhile
+        h.approve()
+        self.assertEqual(h.bridge.sent, [])
+        self.assertIn("Nothing typed yet", h.telegram.last_text)
+
+    def test_unknown_foreground_override_and_rewarn_on_change(self):
+        h = Harness()
+        h.bridge.screen = "some output\nmore output"
+        h.msg("Review the packet")
+        self.assertIn("Foreground: unknown", h.telegram.last_text)
+        h.approve()
+        self.assertEqual(h.bridge.sent, [])
+        override = h.pending_buttons()[0][1]
+        h.bridge.screen = "PS C:\\scratch> "  # changed since warning
+        h.tap(override)
+        self.assertEqual(h.bridge.sent, [])  # re-warned, not sent
+        self.assertIn("PowerShell", h.telegram.last_text)
+        h.tap(h.pending_buttons()[0][1])  # override matching warning
+        self.assertEqual(len(h.bridge.sent), 1)
+
+    def test_capture_failure_fails_closed_to_override(self):
+        h = Harness()
+        def boom(pane):
+            raise RuntimeError("bridge down")
+        h.bridge.capture = boom
+        h.msg("Review the packet")
+        h.approve()
+        self.assertEqual(h.bridge.sent, [])
+        h.tap(h.pending_buttons()[0][1])
+        self.assertEqual(len(h.bridge.sent), 1)
+
+
+class RestartWatchTest(unittest.TestCase):
+    def _watching(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        self.assertIsNotNone(h.daemon._auto_reply)
+        return h
+
+    def _restart(self, h):
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        return daemon
+
+    def test_watch_persisted_hash_only_and_resumed(self):
+        h = self._watching()
+        raw = (h.home / "watch.json").read_text()
+        self.assertNotIn("run review", raw)  # no message/pane text
+        daemon = self._restart(h)
+        daemon.startup_reconcile()
+        self.assertIn("watch resumed", h.telegram.last_text)
+        self.assertIn("dropped", h.telegram.last_text)
+        self.assertIsNotNone(daemon._auto_reply)
+        h.bridge.screen = "Grade: B+ fix-first\nPS C:\\scratch> "
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertIn("truncated", h.telegram.last_text)
+        self.assertFalse((h.home / "watch.json").exists())
+
+    def test_watch_lost_on_generation_change_reported(self):
+        h = self._watching()
+        state = h.state()
+        state.paused = True
+        state.bump()  # local pause while relay down
+        h.store.save(state)
+        daemon = self._restart(h)
+        daemon.startup_reconcile()
+        self.assertIn("watch was lost", h.telegram.last_text)
+        self.assertIsNone(daemon._auto_reply)
+        self.assertFalse((h.home / "watch.json").exists())
+
+    def test_corrupt_watch_dropped_and_reported(self):
+        h = Harness()
+        (h.home / "watch.json").write_text("{garbage")
+        h.daemon.startup_reconcile()
+        self.assertIn("corrupt", h.telegram.last_text)
+        self.assertFalse((h.home / "watch.json").exists())
+
+    def test_startup_notice_throttled(self):
+        h = Harness()
+        h.daemon.startup_reconcile()
+        self.assertIn("Relay restarted", h.telegram.last_text)
+        count = len(h.telegram.messages)
+        h.daemon.startup_reconcile()
+        self.assertEqual(len(h.telegram.messages), count)
+        h.clock[0] += muse_tg.STARTUP_NOTICE_MIN_INTERVAL + 1
+        h.daemon.startup_reconcile()
+        self.assertEqual(len(h.telegram.messages), count + 1)
+
+    def test_drop_pending_retries_transient_failure(self):
+        h = Harness()
+        calls = []
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise MuseTGError("Telegram deleteWebhook unreachable")
+        h.telegram.delete_webhook_drop_pending = flaky
+        sleeps = []
+        h.daemon.sleeper = sleeps.append
+        h.daemon._drop_pending_with_retry()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_drop_pending_409_fatal(self):
+        h = Harness()
+        def conflict():
+            raise muse_tg.TelegramError("Conflict", code=409)
+        h.telegram.delete_webhook_drop_pending = conflict
+        with self.assertRaises(MuseTGError):
+            h.daemon._drop_pending_with_retry()
+
+    def test_old_state_without_startup_notice_field_loads(self):
+        h = Harness()
+        raw = json.loads((h.home / "state.json").read_text())
+        raw.pop("last_startup_notice_at", None)
+        (h.home / "state.json").write_text(json.dumps(raw))
+        self.assertEqual(h.store.load().last_startup_notice_at, 0.0)
+
+
+class StatusDetailTest(unittest.TestCase):
+    def test_status_shows_thinking_foreground_then_last_result(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.clock[0] += 30
+        h.msg("/status")
+        self.assertIn("Agent: thinking", h.telegram.last_text)
+        self.assertIn("Watch: watching", h.telegram.last_text)
+        self.assertIn("Foreground: PowerShell", h.telegram.last_text)
+        h.bridge.screen = "done\nPS C:\\scratch> "
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        h.clock[0] += 30
+        h.msg("/status")
+        self.assertIn("last result done", h.telegram.last_text)
+        self.assertIn("Watch: none", h.telegram.last_text)
+
+
+class CaptureTruncationTest(unittest.TestCase):
+    def test_full_screen_capture_labelled_last_screen_only(self):
+        h = Harness()
+        h.bridge.screen = "\n".join(
+            f"finding line {i} " + "x" * 80 for i in range(40))
+        h.msg("/capture")
+        self.assertIn("Last screen only", h.telegram.last_text)
+        h.tap(h.pending_buttons()[0][1])
+        self.assertIn("earlier output truncated",
+                      h.telegram.edits[-1][2].text)
+
+    def test_short_capture_still_labelled_screen_only(self):
+        # Capture is always screen-not-scrollback; a short screen
+        # can still have scrolled earlier output off.
+        h = Harness()
+        h.bridge.screen = "line1\nline2 done\n"
+        h.msg("/capture")
+        self.assertIn("Last screen only", h.telegram.last_text)
+
+    def test_auto_reply_transcript_recovers_scrolled_lines(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.bridge.screen = "\n".join(
+            [f"finding line {i} review" for i in range(1, 21)]
+            + ["working"])
+        h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+        h.daemon._poll_auto_reply()
+        h.bridge.screen = "\n".join(
+            [f"finding line {i} review" for i in range(15, 36)]
+            + ["Grade: B+ fix-first", "PS C:\\scratch> "])
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertNotIn("scrolled between captures",
+                         h.telegram.last_text)
+        card = h.telegram.cards[-1][1]
+        h.tap([b for row in card.buttons for b in row
+               if b[1].startswith("r:")][0][1])
+        raw = h.telegram.edits[-1][2].text
+        self.assertIn("finding line 2 review", raw)
+        self.assertIn("finding line 35 review", raw)
+        self.assertIn("stitched captures", raw)
+
+
+class RawPagingCallbackTest(unittest.TestCase):
+    def test_transcript_raw_pages_via_buttons(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.bridge.screen = "\n".join(
+            [f"finding line {i} " + "x" * 90 for i in range(1, 31)]
+            + ["working"])
+        h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+        h.daemon._poll_auto_reply()
+        h.bridge.screen = "\n".join(
+            [f"finding line {i} " + "x" * 90 for i in range(25, 56)]
+            + ["PS C:\\scratch> "])
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        card = h.telegram.cards[-1][1]
+        h.tap([b for row in card.buttons for b in row
+               if b[1].startswith("r:")][0][1])
+        self.assertIn("page 1/", h.telegram.edits[-1][2].text)
+        buttons = [b for row in h.telegram.edits[-1][2].buttons
+                   for b in row]
+        h.tap([d for label, d in buttons
+               if label.startswith("Next")][0])
+        self.assertIn("page 2/", h.telegram.edits[-1][2].text)
+        buttons = [b for row in h.telegram.edits[-1][2].buttons
+                   for b in row]
+        h.tap([d for label, d in buttons
+               if label.startswith("⬅")][0])
+        self.assertIn("page 1/", h.telegram.edits[-1][2].text)
+
+
+class ReviewFixDaemonTest(unittest.TestCase):
+    def test_escape_heavy_text_refused_exact_preview(self):
+        h = Harness()
+        h.msg("&" * 1000)
+        self.assertIn("HTML-special", h.telegram.last_text)
+        self.assertEqual(h.bridge.sent, [])
+
+    def test_partial_shell_command_blocks_prose(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> opencode"
+        h.msg("Review the packet")
+        h.approve()
+        self.assertEqual(h.bridge.sent, [])
+        self.assertIn("Nothing typed yet", h.telegram.last_text)
+
+    def test_timeout_watch_restart_fresh_keep_waiting_card(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS + 1
+        h.daemon._poll_auto_reply()
+        self.assertIn("Still working", h.telegram.last_text)
+        # Restart: old card button is dead, fresh card must resume.
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        daemon.startup_reconcile()
+        self.assertIn("fresh Keep waiting", h.telegram.messages[-2][1])
+        card = h.telegram.cards[-1][1]
+        self.assertIn("Still working", card.text)
+        keep = [b for row in card.buttons for b in row
+                if b[1].startswith("w:")][0]
+        h.tap(keep[1])
+        self.assertIsNotNone(daemon._auto_reply)
+        h.bridge.screen = "Grade: A ship it\nPS C:\\scratch> "
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+
+    def test_lost_watch_reported_despite_notice_throttle(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.daemon.startup_reconcile()  # sets throttle timestamp
+        state = h.state()
+        state.paused = True
+        state.bump()
+        h.store.save(state)
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        daemon.startup_reconcile()  # same clock: inside throttle
+        self.assertIn("watch was lost", h.telegram.last_text)
+
+    def test_finished_while_down_is_done_not_still_working(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        daemon.startup_reconcile()
+        h.bridge.screen = "Grade: B+ fix-first\nPS C:\\scratch> "
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS + 60
+        daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertNotIn("Still working", h.telegram.last_text)
+
+    def test_baseline_verdict_not_in_new_summary(self):
+        h = Harness()
+        h.bridge.screen = "Grade: A old result\nPS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.bridge.screen = "new finding only here\nPS C:\\scratch> "
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertNotIn("old result", h.telegram.last_text)
+
+    def test_raw_reveal_bound_to_generation_and_pause(self):
+        h = Harness()
+        h.bridge.screen = "line1\nline2\n"
+        h.msg("/capture")
+        raw = h.pending_buttons()[0][1]
+        state = h.state()
+        state.paused = True
+        state.bump()
+        h.store.save(state)
+        edits = len(h.telegram.edits)
+        h.tap(raw)
+        self.assertEqual(len(h.telegram.edits), edits)
+        self.assertIn("Stale", h.telegram.callbacks[-1][1])
+
+    def test_forged_keep_waiting_on_done_card_no_resume(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS + 1
+        h.daemon._poll_auto_reply()  # timeout, resume armed
+        h.msg("/capture", date=h.clock[0])
+        capture_buttons = [b for row in h.telegram.cards[-1][1].buttons
+                           for b in row]
+        capture_nonce = capture_buttons[0][1].split(":", 1)[1]
+        h.tap(f"w:{capture_nonce}")
+        self.assertIsNone(h.daemon._auto_reply)
+        self.assertIn("No watch", h.telegram.callbacks[-1][1])

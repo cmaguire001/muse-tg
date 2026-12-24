@@ -202,18 +202,23 @@ def render_status_card(*, pane_label: str, agent_label: str,
                        state: PaneState, updated_label: str,
                        relay_healthy: bool = True,
                        paused: bool = False,
-                       generation: Optional[int] = None) -> Card:
+                       generation: Optional[int] = None,
+                       detail_lines: tuple[str, ...] = ()) -> Card:
     """Header is labels only -- never pane content (preview leak).
 
     Buttons carry the state generation they were rendered for; the
     daemon refuses taps whose generation is stale, so an old status
     card cannot undo a later local pause or disclose a capture.
     generation=None renders deliberately stale (relay-down) buttons.
+    detail_lines are daemon-derived labels (agent/watch/foreground
+    state), never raw pane text.
     """
     relay = "relay healthy" if relay_healthy else "relay down"
     text = (f"🦖 {escape_html(pane_label)} · {escape_html(agent_label)}\n"
             f"{state.value} · updated {escape_html(updated_label)}\n"
             f"Supervisor: watching · {relay}")
+    for line in detail_lines:
+        text += f"\n{escape_html(line)}"
     gen = "stale" if generation is None else str(generation)
     pause_btn: Button = ("▶️ Resume", f"ui:resume:{gen}") if paused else (
         "⏸ Pause", f"ui:pause:{gen}")
@@ -230,6 +235,11 @@ class ApprovalCard:
     pane_label: str
     expires_label: str
     verdict: Verdict
+    # Destination state at preview time (shell/agent/unknown + label).
+    # The Approve button names it, so a tap is informed about what
+    # will receive the text, not just the exact text itself.
+    foreground_kind: str = "unknown"
+    foreground_label: str = "unknown"
     nonce: str = field(default_factory=lambda: secrets.token_urlsafe(9))
     resolved: Optional[str] = None  # approved|denied|expired|superseded
     resolved_label: str = ""
@@ -247,19 +257,41 @@ class ApprovalCard:
                         buttons=[], notify=False)
         shown = escape_html(self.payload)
         if len(shown) > 3200:
+            # Budget on the ESCAPED form (& < > expand 4-5x): slicing
+            # by unescaped length duplicated escape-heavy payloads
+            # and Telegram then truncated the card, cutting off the
+            # foreground warning. The daemon refuses text whose exact
+            # preview cannot fit, so this omission path is only for
+            # direct UI use with over-long payloads.
             digest = hashlib.sha256(self.payload.encode()).hexdigest()[:12]
-            keep = 1500
+            keep = len(self.payload) // 2
+            while keep > 0 and len(escape_html(self.payload[:keep])) \
+                    + len(escape_html(self.payload[-keep:])) > 3000:
+                keep = int(keep * 0.8)
             omitted = len(self.payload) - 2 * keep
             shown = (escape_html(self.payload[:keep])
                      + f"\n[…{omitted} chars omitted · sha256:{digest}…]\n"
                      + escape_html(self.payload[-keep:]))
+        if self.foreground_kind == "shell":
+            foreground_line = (
+                f"⚠️ Foreground: {escape_html(self.foreground_label)} "
+                "(shell prompt — text would run as a shell command)")
+            approve_label = f"⚠️ Approve — send to {self.foreground_label}"
+        elif self.foreground_kind == "agent":
+            foreground_line = "Foreground: agent UI"
+            approve_label = "✅ Approve — send to agent"
+        else:
+            foreground_line = ("⚠️ Foreground: unknown "
+                               "(could not tell what will receive this)")
+            approve_label = "⚠️ Approve — foreground unknown"
         text = (f"⚠️ Type into {escape_html(self.pane_label)}?\n"
                 f"<code>{shown}</code>\n\n"
+                f"{foreground_line}\n"
                 f"{self.verdict.render_line()}\n"
                 f"Expires {escape_html(self.expires_label)} · "
                 f"pane {escape_html(self.pane_label)}")
         return Card(text=text, notify=True, buttons=[[
-            ("✅ Approve", f"a:{self.nonce}"),
+            (approve_label, f"a:{self.nonce}"),
             ("🚫 Deny", f"d:{self.nonce}"),
             ("✏️ Edit", f"e:{self.nonce}"),
         ]])
@@ -304,7 +336,9 @@ _SUMMARY_BULLET_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+")
 _SUMMARY_VERDICT_RE = re.compile(
     r"\b(no blocker|blocker|verdict|ship it|do not merge|don't merge|"
     r"fix before merge|claims? match|match(?:es)? the patch|"
-    r"ready to merge|not ready|approved|rejected)\b", re.IGNORECASE)
+    r"ready to merge|not ready|approved|rejected|ship call|"
+    r"fix-first|fix first)\b"
+    r"|\bgrade\s*[:\-]?\s*[A-F][+-]?\b", re.IGNORECASE)
 _SUMMARY_FINDING_RE = re.compile(
     r"\b(high|medium|low|critical|severity|finding|nit|bug|risk|"
     r"guard|missing|fails?|failed|error|contingent|unsafe|leak)\b",
@@ -322,7 +356,11 @@ def _summary_units(cleaned: str) -> list[tuple[str, bool]]:
         if not line or _SUMMARY_NOISE_RE.match(line):
             continue
         if line.startswith("#"):
-            continue  # heading: context for raw tail, not a finding
+            heading = line.lstrip("#").strip()
+            if not re.search(r"\b(grade|verdict|ship call)\b",
+                             heading, re.IGNORECASE):
+                continue  # heading: context, not a finding
+            line = heading  # "## Grade: B+" IS the verdict
         bullet = bool(_SUMMARY_BULLET_RE.match(line))
         text = _SUMMARY_BULLET_RE.sub("", line).replace("**", "")
         text = text.replace("`", "").strip()
@@ -485,6 +523,11 @@ class ResultCard:
     raw_shown: bool = False
     waiting_choices: tuple[WaitingChoice, ...] = ()
     answered_label: str = ""  # set once; buttons never resurrect
+    # Honest truncation labelling: capture is a screen, not
+    # scrollback, so long output can scroll off before it is seen.
+    truncation_note: str = ""
+    raw_source_label: str = "screen, not scrollback"
+    raw_page: int = 0
     nonce: str = field(default_factory=lambda: secrets.token_urlsafe(9))
 
     @property
@@ -492,28 +535,53 @@ class ResultCard:
         return (self.outcome in ("error", "waiting")
                 or self.duration_seconds > RESULT_NOTIFY_SECONDS)
 
+    def raw_pages(self) -> list[str]:
+        """Split raw text into Telegram-sized pages by line, so long
+        output pages through with Next/Prev instead of being middle-
+        truncated away. A single over-long line is hard-truncated
+        with a marker (the only lossy case, and it is labelled)."""
+        budget = TELEGRAM_LIMIT - 900  # head + summary + header room
+        pages: list[str] = []
+        current: list[str] = []
+        used = 0
+        for line in self.raw_tail_text.split("\n"):
+            shown = line
+            if len(escape_html(shown)) > budget:
+                # Shrink on the escaped form: & < > expand, slicing
+                # escaped HTML can split an entity.
+                keep = budget // 2
+                while keep > 0 and len(escape_html(shown[:keep])) \
+                        > budget - 30:
+                    keep = int(keep * 0.8)
+                shown = shown[:keep] + " […line truncated…]"
+            cost = len(escape_html(shown)) + 1
+            if current and used + cost > budget:
+                pages.append("\n".join(current))
+                current, used = [], 0
+            current.append(shown)
+            used += cost
+        if current or not pages:
+            pages.append("\n".join(current))
+        return pages
+
     def _raw_block(self) -> str:
-        body = self.raw_tail_text
-        header = (f"Raw tail · {self.raw_lines} lines · "
-                  f"{self.captured_label} (screen, not scrollback)")
-        # Fit Telegram limit: shrink tail, then truncate middle w/ marker.
-        for keep in (None, 20, 10):
-            candidate = body if keep is None else tail_lines(body, keep)
-            block = f"{header}\n<pre>{escape_html(candidate)}</pre>"
-            if len(block) <= TELEGRAM_LIMIT - 600:
-                return block
-        budget = TELEGRAM_LIMIT - 700
-        marker = "\n[…middle truncated…]\n"
-        # Shrink on the escaped form: & < > expand, and slicing escaped
-        # HTML can split an entity or tag and Telegram rejects the edit.
-        keep = budget // 2
-        while keep > 0:
-            truncated = body[:keep] + marker + body[-keep:]
-            block = f"{header}\n<pre>{escape_html(truncated)}</pre>"
-            if len(block) <= budget:
-                return block
-            keep = int(keep * 0.8)
-        return f"{header}\n<pre>{escape_html(marker.strip())}</pre>"
+        pages = self.raw_pages()
+        self.raw_page = max(0, min(self.raw_page, len(pages) - 1))
+        page_note = (f" · page {self.raw_page + 1}/{len(pages)}"
+                     if len(pages) > 1 else "")
+        header = (f"Raw tail · {self.raw_lines} lines{page_note} · "
+                  f"{self.captured_label} ({self.raw_source_label})")
+        return f"{header}\n<pre>{escape_html(pages[self.raw_page])}</pre>"
+
+    def raw_next(self) -> Card:
+        self.raw_page = min(self.raw_page + 1, len(self.raw_pages()) - 1)
+        self.raw_shown = True
+        return self.render()
+
+    def raw_prev(self) -> Card:
+        self.raw_page = max(self.raw_page - 1, 0)
+        self.raw_shown = True
+        return self.render()
 
     def render(self) -> Card:
         if self.outcome == "done":
@@ -546,6 +614,8 @@ class ResultCard:
         else:
             raise ValueError(self.outcome)
         text = f"{escape_html(head)}\n{body}"
+        if self.truncation_note:
+            text += f"\n⚠️ {escape_html(self.truncation_note)}"
         if self.raw_shown:
             text += "\n\n" + self._raw_block()
         buttons: ButtonRows = []
@@ -565,6 +635,13 @@ class ResultCard:
              f"r:{self.nonce}"),
             ("↩️ Reply", f"reply:{self.nonce}"),
         ])
+        if self.raw_shown and len(self.raw_pages()) > 1:
+            page = max(0, min(self.raw_page, len(self.raw_pages()) - 1))
+            buttons.append([
+                ("⬅️ Prev", f"rp:{self.nonce}"),
+                (f"{page + 1}/{len(self.raw_pages())}", f"noop:{self.nonce}"),
+                ("Next ➡️", f"rn:{self.nonce}"),
+            ])
         if self.outcome == "timeout":
             buttons[-1].insert(0, ("⏳ Keep waiting", f"w:{self.nonce}"))
         return Card(text=text, buttons=buttons,
@@ -573,6 +650,175 @@ class ResultCard:
     def toggle_raw(self) -> Card:
         self.raw_shown = not self.raw_shown
         return self.render()
+
+
+# ---------------------------------------------------------------------------
+# Foreground classification (what will receive typed text?)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ForegroundInfo:
+    kind: str   # shell | agent | unknown
+    label: str  # PowerShell | cmd | shell | agent UI | unknown
+
+
+_SHELL_PROMPT_RES = (
+    # Prompt alone OR prompt + partially typed input: typed text
+    # would append to that partial command and Enter executes it.
+    (re.compile(r"^(?:\([^)]+\)\s*)?PS\s+\S[^>]*>(?:\s+.*)?$"),
+     "PowerShell"),
+    (re.compile(r"^(?:\([^)]+\)\s*)?[A-Za-z]:\\[^>]*>(?:\s+.*)?$"),
+     "cmd"),
+    (re.compile(r"^\S+@\S+[:\s][^$#]*[$#](?:\s+.*)?$"), "shell"),
+    (re.compile(r"^\S+@\S+\s+[^>]*>(?:\s+.*)?$"), "shell"),  # fish
+    (re.compile(r"^(?:\([^)]+\)\s*)?(?:~|/[\w.\-/]*)\s*[$#%]\s*$"),
+     "shell"),
+    (re.compile(r"^\S+\s+[$#%]\s*$"), "shell"),  # generic prompt
+    (re.compile(r"^[$#]\s*$"), "shell"),
+)
+# Strong agent input-box evidence only. Agent-related OUTPUT
+# (mentions of opencode/codex/thinking, a historical [y/n]) proves
+# nothing about what receives typed text: a running shell program
+# printing those words would otherwise classify as agent.
+_AGENT_MARKER_RE = re.compile(
+    r"(esc to interrupt|ctrl\+c to (interrupt|stop|cancel)|"
+    r"ask anything|type a message|message opencode|"
+    r"press enter to send)", re.IGNORECASE)
+_AGENT_CURSOR_RE = re.compile(r"^[❯›]\s*$")  # bare > is ambiguous
+
+
+def classify_foreground(cleaned: str) -> ForegroundInfo:
+    """Classify what is foreground at the screen tail.
+
+    Only the last non-empty line can prove a shell prompt: a
+    ``PS C:\\>`` quoted mid-screen in agent output is history, not
+    the destination (negative control). A prompt with partially
+    typed input is still a shell. Agent requires strong input-box
+    evidence (cursor, waiting prompt at the tail, interrupt hint);
+    agent-related output alone is unknown. Anything else is
+    honestly unknown -- callers must fail closed to a warning,
+    never assume agent.
+    """
+    lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
+    if not lines:
+        return ForegroundInfo("unknown", "unknown")
+    last = lines[-1]
+    for pattern, label in _SHELL_PROMPT_RES:
+        if pattern.match(last):
+            return ForegroundInfo("shell", label)
+    if _AGENT_CURSOR_RE.match(last) or detect_waiting_choices(cleaned):
+        return ForegroundInfo("agent", "agent UI")
+    tail = "\n".join(lines[-8:])
+    if _AGENT_MARKER_RE.search(tail):
+        return ForegroundInfo("agent", "agent UI")
+    return ForegroundInfo("unknown", "unknown")
+
+
+# Conservative shell-command shape: known executables / paths only.
+# English prose that happens to start with a verb ("Review the
+# packet", "make sure...", "echo the finding", "git status is
+# clean, explain") must NOT match -- that prose typed into a shell
+# is exactly the accident this guard exists to prevent. Verbs are
+# case-sensitive lowercase (commands are typed lowercase; prose
+# capitalizes), PowerShell cmdlets PascalCase.
+_SHELL_VERB_RE = re.compile(
+    r"^(?:python3?|py|pip3?|npm|npx|node|deno|bun|cargo|"
+    r"opencode|Muse|codex|aider|rex|muse-rex|muse-tg|ls|dir|cd|pwd|"
+    r"ssh|scp|docker|kubectl|pytest|"
+    r"Get-\w+|Set-\w+|New-\w+|Remove-\w+|Start-\w+|Stop-\w+|"
+    r"Invoke-\w+|Test-\w+|Select-\w+|Where-\w+|ForEach-\w+)\b")
+_GIT_COMMAND_RE = re.compile(
+    r"^git\s+(?:status|diff|log|push|pull|commit|add|branch|"
+    r"checkout|switch|clone|fetch|merge|rebase|stash|show|"
+    r"rev-parse|restore|reset|tag|remote|config|init|mv|rm)\b"
+    r"(?![^\n]*,\s+(?:explain|review|fix|please)\b)")
+_EXE_RE = re.compile(
+    r"^(?i:[\w.\-\\/:]+\.(?:cmd|exe|bat|ps1|sh))\b")
+_PATH_RE = re.compile(r"^(?:\.{1,2}[\\/]\S+|[A-Za-z]:\\\S+|/\S+/\S+)")
+# Second token that still looks like a command invocation, not prose
+# ("opencode.cmd run ..." yes; "something.exe is broken" no).
+_COMMAND_ARG_RE = re.compile(
+    r"^(?:run|exec|start|build|test|check|doctor|status|capture|"
+    r"send|watch|sessions|install|update|--?[\w-]+|[\"\']|\S*[\\/]\S*)$")
+
+
+def looks_like_shell_command(text: str) -> bool:
+    """True only for text shaped like an intentional shell command.
+    Used to decide whether a shell foreground needs a second,
+    explicit override tap (prose) or the informed Approve tap on a
+    card that already named the shell is enough (command)."""
+    text = text.strip()
+    if not text:
+        return False
+    if _GIT_COMMAND_RE.match(text):
+        return True
+    if _SHELL_VERB_RE.match(text):
+        return True
+    match = _EXE_RE.match(text) or _PATH_RE.match(text)
+    if match:
+        rest = text[match.end():].strip()
+        if not rest:
+            return True
+        return bool(_COMMAND_ARG_RE.match(rest.split()[0]))
+    return False
+
+
+def stitch_lines(existing: list[str],
+                 new: list[str]) -> tuple[list[str], bool]:
+    """Stitch a fresh screen onto a transcript. Returns (lines, gap).
+
+    Capture is a screen window, not scrollback: periodic captures
+    during a watch are stitched before lines scroll off. Anchors on
+    the last transcript lines found in the new screen (tolerating a
+    changed status line at the tail) and appends only what follows.
+    Repeated lines (``}``, separators, prompts) are disambiguated by
+    surrounding-context match, never by blindly taking the last
+    occurrence, which would skip intervening new lines silently.
+    No anchor in the last 12 lines = output scrolled faster than
+    polling: gap=True, separator inserted, never silently merged.
+    """
+    existing = [l for l in existing]
+    new = [l for l in new if l.strip()]
+    if not new:
+        return existing, False
+    if not existing:
+        return list(new), False
+    if existing[-len(new):] == new:
+        return existing, False  # same screen re-captured
+    for back in range(min(12, len(existing))):
+        anchor = existing[-1 - back]
+        if not anchor.strip() or anchor.startswith("[…"):
+            continue
+        positions = [i for i, l in enumerate(new) if l == anchor]
+        if not positions:
+            continue
+        def context_score(pos: int) -> int:
+            score = 0
+            # Lines before the anchor matching transcript context.
+            step = 1
+            while (pos - step >= 0
+                   and len(existing) - 1 - back - step >= 0
+                   and new[pos - step]
+                   == existing[len(existing) - 1 - back - step]):
+                score += 1
+                step += 1
+            # Lines after the anchor matching what transcript has.
+            following = existing[len(existing) - back:] if back else []
+            step = 0
+            while (step < len(following) and pos + 1 + step < len(new)
+                   and new[pos + 1 + step] == following[step]):
+                score += 1
+                step += 1
+            return score
+        pos = max(positions, key=lambda p: (context_score(p), p))
+        following = existing[len(existing) - back:] if back else []
+        matched = 0
+        while (matched < len(following)
+               and pos + 1 + matched < len(new)
+               and new[pos + 1 + matched] == following[matched]):
+            matched += 1
+        return existing + new[pos + 1 + matched:], False
+    return existing + ["[…output scrolled between captures…]"] + new, True
 
 
 # ---------------------------------------------------------------------------
@@ -607,12 +853,13 @@ def classify_pane(cleaned: str) -> str:
     if not lines:
         return "working"
     tail = "\n".join(lines[-12:])
-    if detect_waiting_choices(cleaned) or _WAITING_RE.search(tail):
-        return "waiting"
-    # Prompt returned = command ended, even if output mentions errors
-    # (a review discussing "tests failed" is done, not an error state).
+    # Prompt returned = command ended, even if output mentions
+    # errors or a historical [y/n] (a review discussing "tests
+    # failed" above a shell prompt is done, not waiting/error).
     if _PROMPT_RE.search(lines[-1]) and not _WORKING_RE.search(lines[-1]):
         return "done"
+    if detect_waiting_choices(cleaned) or _WAITING_RE.search(tail):
+        return "waiting"
     if _ERROR_RE.search(tail):
         return "error"
     return "working"

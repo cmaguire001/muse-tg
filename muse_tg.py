@@ -25,6 +25,14 @@ Security model (see README for the full version)
   approval (in memory only, hash-bound, single-use nonce, 5-minute
   expiry) and is typed only when the owner taps Approve. Pause,
   unpair, kill, pane change and daemon restart all invalidate it.
+  Approval also binds destination state: the card names the pane
+  foreground (shell/agent/unknown), the pane is re-captured at
+  Approve, and prose headed for a shell prompt (or an unknown /
+  changed foreground) needs a second explicit override tap, so
+  approved prose cannot execute as shell input by accident.
+* The post-send auto-reply watch is persisted with no pane/message text so a relay restart resumes it or reports it lost instead of
+  silently dropping the result card; startup also reports that
+  messages queued while offline were dropped.
 * State carries a generation counter bumped by every security-relevant
   change; approvals are bound to the generation they were created in,
   and state is re-read from disk immediately before typing, so a local
@@ -73,6 +81,10 @@ REFUSED_AUDIT_MIN_INTERVAL = 60.0  # stranger spam must not fill the disk
 AUTO_REPLY_POLL_SECONDS = 10.0     # capture poll while watching a send
 AUTO_REPLY_TIMEOUT_SECONDS = 600.0  # then one honest still-working card
 AUTO_REPLY_STABLE_POLLS = 2        # same screen twice before firing
+STARTUP_NOTICE_MIN_INTERVAL = 300.0  # crash-loop must not spam notices
+FOREGROUND_CAPTURE_MIN_INTERVAL = 5.0  # status refresh capture throttle
+TRANSCRIPT_MAX_LINES = 400         # stitched watch transcript cap
+TRANSCRIPT_MAX_CHARS = 30000
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -144,6 +156,7 @@ class State:
     pairing_expires: float = 0.0
     pairing_attempts: int = 0
     status_message_id: Optional[int] = None  # pinned status card; no pane text
+    last_startup_notice_at: float = 0.0  # restart-notice throttle
     _base_generation: Optional[int] = field(default=None, repr=False)
 
     @property
@@ -167,6 +180,7 @@ class State:
             "pairing_expires": self.pairing_expires,
             "pairing_attempts": self.pairing_attempts,
             "status_message_id": self.status_message_id,
+            "last_startup_notice_at": self.last_startup_notice_at,
         }
 
     @classmethod
@@ -197,6 +211,13 @@ class State:
         if not isinstance(expires, (int, float)) or isinstance(expires, bool) \
                 or expires != expires or expires in (float("inf"), float("-inf")):
             raise MuseTGError("state field pairing_expires is corrupt")
+        notice_at = raw.get("last_startup_notice_at", 0.0)
+        if not isinstance(notice_at, (int, float)) \
+                or isinstance(notice_at, bool) or notice_at != notice_at \
+                or notice_at in (float("inf"), float("-inf")) \
+                or notice_at < 0:
+            raise MuseTGError(
+                "state field last_startup_notice_at is corrupt")
         for key in ("generation", "offset", "pairing_attempts"):
             if req_int(key) < 0:
                 raise MuseTGError(f"state field {key} is corrupt")
@@ -210,6 +231,7 @@ class State:
             pairing_attempts=req_int("pairing_attempts"),
             # Absent in pre-UI state files: default None, never required.
             status_message_id=opt_int("status_message_id"),
+            last_startup_notice_at=float(notice_at),
         )
         state._base_generation = state.generation
         return state
@@ -730,8 +752,11 @@ class MockBridge:
 
 @dataclass
 class AutoReplyWatch:
-    """One post-send watch. Memory-only; restart/pause/kill/new send
-    cancels. Fires at most one result card (cleared before sending)."""
+    """One post-send watch. Persisted in watch.json with no pane/message text so a relay restart resumes or reports it; pause/kill/
+    unpair/new send cancels. Fires at most one result card (cleared
+    before sending). The stitched transcript is memory-only: it is
+    pane text and is never written to disk, so a resumed watch
+    labels its result truncated."""
     pane: str
     chat_id: int
     owner_id: int
@@ -743,6 +768,15 @@ class AutoReplyWatch:
     last_hash: str = ""
     stable: int = 0
     changed: bool = False
+    transcript: list = field(default_factory=list)
+    transcript_truncated: bool = False
+    transcript_gap: bool = False
+    # Transcript seeded with the pre-send baseline screen: that
+    # baseline scrolling off on the first new output is not a gap.
+    transcript_seeded: bool = False
+    # Baseline capture failed at send time: first poll re-baselines
+    # instead of firing on a pre-existing done/waiting screen.
+    needs_rebaseline: bool = False
 
 
 @dataclass
@@ -772,11 +806,18 @@ class PendingApproval:
     pane: str
     generation: int
     expires: float
+    # Destination state shown on the card, and the foreground kind
+    # the owner was warned about when an override was armed. An
+    # override tap only sends into that same kind (or an agent UI).
+    foreground_kind: str = "unknown"
+    foreground_label: str = "unknown"
+    override_warned_kind: Optional[str] = None
+    override_warned_label: str = ""
 
 
 HELP_TEXT = (
     "muse-tg commands:\n"
-    "/status - pairing, pane, pause state\n"
+    "/status - pairing, pane, agent/watch/foreground state\n"
     "/capture - show the pane screen\n"
     "/pause - block typing (invalidates pending approval)\n"
     "/resume - allow typing again\n"
@@ -814,12 +855,14 @@ class Daemon:
     def __init__(self, store: StateStore, audit: AuditLog,
                  telegram: TelegramClient, bridge: Bridge,
                  clock: Callable[[], float] = time.time,
-                 token_path: Optional[Path] = None):
+                 token_path: Optional[Path] = None,
+                 sleeper: Callable[[float], None] = time.sleep):
         self.store = store
         self.audit = audit
         self.telegram = telegram
         self.bridge = bridge
         self.clock = clock
+        self.sleeper = sleeper
         self.token_path = token_path
         # In-memory only, reset at startup after drop-pending: Telegram
         # may randomize update ids after a week idle, so a persisted
@@ -834,13 +877,22 @@ class Daemon:
         # authoritative). Cards are memory-only like pending approvals.
         self._approval_card: Optional[ui.ApprovalCard] = None
         self._approval_message_id: Optional[int] = None
-        self._result_cards: dict[str, tuple[ui.ResultCard, Optional[int], float]] = {}
+        # nonce -> (card, message_id, expiry, generation, pane)
+        self._result_cards: dict[str, tuple] = {}
+        self._watch_persist_failed = False
         self._status_mgr: Optional[ui.StatusCardManager] = None
         self._agent_label = "agent"  # manual label (spec section 8 default)
         self._auto_reply: Optional[AutoReplyWatch] = None
         # Retained after a timeout card so Keep waiting can resume.
         self._auto_reply_resume: Optional[AutoReplyWatch] = None
         self._waiting_answer: Optional[PendingWaitingAnswer] = None
+        # Status detail (derived labels only, never pane text):
+        # last foreground check and last result outcome/time, so
+        # /status answers busy vs idle vs done without a capture.
+        self._last_foreground: Optional[ui.ForegroundInfo] = None
+        self._last_foreground_at: float = 0.0
+        self._last_pane_class: str = ""
+        self._last_result: Optional[tuple[str, float]] = None
 
     # -- helpers ---------------------------------------------------------
 
@@ -877,10 +929,94 @@ class Daemon:
         card.resolve(outcome, label)
         return self._edit_card_best_effort(chat_id, message_id, card.render())
 
+    # -- foreground / status detail --------------------------------------
+
+    def _capture_foreground(self, pane: str, *, force: bool = False,
+                            ) -> tuple[Optional[str], str,
+                                       ui.ForegroundInfo]:
+        """Capture pane and classify destination. Returns
+        (screen or None on failure, cleaned, info). Failure is
+        unknown, never assumed agent. Status-refresh captures are
+        throttled; send-path checks pass force=True."""
+        now = self.clock()
+        if (not force and self._last_foreground is not None
+                and now - self._last_foreground_at
+                < FOREGROUND_CAPTURE_MIN_INTERVAL):
+            return None, "", self._last_foreground
+        try:
+            screen = self.bridge.capture(pane)
+        except Exception:
+            info = ui.ForegroundInfo("unknown", "unknown")
+            self._last_foreground, self._last_foreground_at = info, now
+            return None, "", info
+        cleaned = ui.clean_pane_text(sanitize_pane(screen))
+        info = ui.classify_foreground(cleaned)
+        self._last_foreground, self._last_foreground_at = info, now
+        self._last_pane_class = ui.classify_pane(cleaned)
+        return screen, cleaned, info
+
+    @staticmethod
+    def _hhmm(epoch: float) -> str:
+        return datetime.fromtimestamp(epoch, timezone.utc).strftime(
+            "%H:%M UTC")
+
+    def _status_detail_lines(self, state: State) -> list[str]:
+        """Agent/watch/foreground lines: busy vs idle vs done must be
+        distinguishable from Telegram without a manual capture."""
+        lines: list[str] = []
+        now = self.clock()
+        if self._auto_reply is not None:
+            watch = self._auto_reply
+            lines.append(
+                f"Agent: thinking (watching since "
+                f"{self._hhmm(watch.started)}, "
+                f"{int(max(0.0, now - watch.started))}s elapsed)")
+            lines.append("Watch: watching for result card")
+        elif self._auto_reply_resume is not None:
+            lines.append("Agent: still working at last check "
+                         "(watch timed out)")
+            lines.append("Watch: timed out — Keep waiting on result card")
+        elif self._waiting_answer is not None:
+            lines.append("Agent: waiting for your answer")
+            lines.append("Watch: none (waiting prompt open)")
+        elif self._last_pane_class == "working":
+            lines.append(
+                f"Agent: busy (pane showed working at "
+                f"{self._hhmm(self._last_foreground_at)}; no watch)")
+            lines.append("Watch: none")
+        elif self._last_result is not None:
+            outcome, at = self._last_result
+            lines.append(
+                f"Agent: idle · last result {outcome} {self._hhmm(at)}")
+            lines.append("Watch: none")
+        else:
+            lines.append("Agent: idle (no watch)")
+            lines.append("Watch: none")
+        if self._last_foreground is not None:
+            info = self._last_foreground
+            label = ("agent UI" if info.kind == "agent"
+                     else info.label if info.kind == "shell"
+                     else "unknown")
+            lines.append(
+                f"Foreground: {label} "
+                f"(checked {self._hhmm(self._last_foreground_at)})")
+        else:
+            lines.append("Foreground: not checked yet")
+        if self.pending is not None:
+            lines.append("Pending approval: yes"
+                         if now <= self.pending.expires
+                         else "Pending approval: expired")
+        if self._watch_persist_failed:
+            lines.append("Watch persistence: FAILED (restart may "
+                         "lose the watch)")
+        return lines
+
     def _status_card(self, state: State) -> ui.Card:
         if state.paused:
             pane_state = ui.PaneState.PAUSED
-        elif self.pending is not None or self._waiting_answer is not None:
+        elif (self.pending is not None
+              and self.clock() <= self.pending.expires) \
+                or self._waiting_answer is not None:
             pane_state = ui.PaneState.WAITING
         elif self._auto_reply is not None:
             pane_state = ui.PaneState.WORKING
@@ -892,10 +1028,12 @@ class Daemon:
             updated_label=datetime.fromtimestamp(
                 self.clock(), timezone.utc).strftime("%H:%M UTC"),
             paused=state.paused,
-            generation=state.generation)
+            generation=state.generation,
+            detail_lines=tuple(self._status_detail_lines(state)))
 
     def _show_status(self, state: State, *, force: bool = False,
-                     create_if_missing: bool = False) -> None:
+                     create_if_missing: bool = False,
+                     capture_foreground: bool = False) -> None:
         """Create/pin or edit the pinned status card; persist its id.
         Best-effort: a Telegram UI failure must not break commands.
         Creation only on pair//status so a fresh status message never
@@ -905,6 +1043,13 @@ class Daemon:
         if not create_if_missing and self._status_mgr is None \
                 and state.status_message_id is None:
             return
+        if capture_foreground and state.pane:
+            # Derived label only; throttled inside. Audit best-effort:
+            # status must answer even if the audit disk is full.
+            self.audit.record_best_effort(
+                "status_foreground", outcome="checked",
+                generation=state.generation, pane=state.pane)
+            self._capture_foreground(state.pane)
         try:
             if self._status_mgr is None or \
                     self._status_mgr.chat_id != state.chat_id:
@@ -913,13 +1058,274 @@ class Daemon:
                     transport, state.chat_id, clock=self.clock)
                 if state.status_message_id is not None:
                     self._status_mgr.message_id = state.status_message_id
-            self._status_mgr.show(self._status_card(state), force=force)
+            try:
+                self._status_mgr.show(self._status_card(state),
+                                      force=force)
+            except Exception as exc:
+                if "message to edit not found" not in str(exc).lower() \
+                        and "message_id_invalid" not in str(exc).lower():
+                    raise
+                # Pinned card was deleted: recreate + re-pin once.
+                self._status_mgr.message_id = None
+                self._status_mgr._pinned = False
+                self._status_mgr._last_card = None
+                self._status_mgr.show(self._status_card(state),
+                                      force=True)
             if self._status_mgr.message_id != state.status_message_id:
                 fresh = self.store.load()
                 fresh.status_message_id = self._status_mgr.message_id
                 self.store.save(fresh)
         except Exception:
             pass
+
+    # -- watch persistence + startup reconciliation ----------------------
+
+    @property
+    def _watch_path(self) -> Path:
+        return self.store.home / "watch.json"
+
+    def _persist_watch(self) -> bool:
+        """Watch record with no pane/message text or transcript so a
+        restart can resume or honestly report the watch. Best-effort:
+        a failed persist degrades to the old in-memory behaviour,
+        never blocks a send that already happened."""
+        watch = self._auto_reply or self._auto_reply_resume
+        if watch is None:
+            return self._clear_persisted_watch()
+        record = {
+            "version": 1, "pane": watch.pane, "chat_id": watch.chat_id,
+            "owner_id": watch.owner_id, "generation": watch.generation,
+            "baseline_hash": watch.baseline_hash,
+            "started": watch.started, "deadline": watch.deadline,
+            "last_hash": watch.last_hash, "stable": watch.stable,
+            "changed": watch.changed,
+            "resume": self._auto_reply is None,
+        }
+        try:
+            self.store.home.mkdir(parents=True, exist_ok=True)
+            tmp = self._watch_path.with_name(
+                f"watch.json.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, (json.dumps(record, sort_keys=True)
+                              + "\n").encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self._watch_path)
+            self._watch_persist_failed = False
+            return True
+        except OSError as exc:
+            self._watch_persist_failed = True
+            print(f"muse-tg: watch persist failed ({exc}); restart "
+                  "may lose the watch", file=sys.stderr)
+            return False
+
+    def _clear_persisted_watch(self) -> bool:
+        for _attempt in range(2):
+            try:
+                self._watch_path.unlink()
+                self._watch_persist_failed = False
+                return True
+            except FileNotFoundError:
+                self._watch_persist_failed = False
+                return True
+            except OSError:
+                continue
+        # A stale watch file could resurrect a finished watch after
+        # restart and duplicate its card: surface, never silent.
+        self._watch_persist_failed = True
+        print("muse-tg: watch clear failed; stale watch.json may "
+              "resurrect after restart", file=sys.stderr)
+        return False
+
+    def _load_persisted_watch(self) -> tuple[Optional[AutoReplyWatch],
+                                             bool, bool]:
+        """(watch, resume_flag, corrupt). Strict shape validation:
+        a corrupt/foreign record is dropped, never guessed at."""
+        if not self._watch_path.exists():
+            return None, False, False
+        try:
+            raw = json.loads(self._watch_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("version") != 1:
+                raise ValueError("shape")
+            def req_int(key: str) -> int:
+                value = raw[key]
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError(key)
+                return value
+            def req_float(key: str) -> float:
+                value = raw[key]
+                if not isinstance(value, (int, float)) \
+                        or isinstance(value, bool) \
+                        or value != value \
+                        or value in (float("inf"), float("-inf")):
+                    raise ValueError(key)
+                return float(value)
+            pane, baseline = raw["pane"], raw["baseline_hash"]
+            if not isinstance(pane, str) or not pane \
+                    or not isinstance(baseline, str) \
+                    or not re.fullmatch(r"[0-9a-f]{64}", baseline):
+                raise ValueError("pane/baseline")
+            last_hash = raw.get("last_hash", "")
+            if not isinstance(last_hash, str) or (
+                    last_hash and not re.fullmatch(r"[0-9a-f]{64}",
+                                                   last_hash)):
+                raise ValueError("last_hash")
+            if not isinstance(raw.get("changed"), bool) \
+                    or not isinstance(raw.get("resume"), bool):
+                raise ValueError("flags")
+            watch = AutoReplyWatch(
+                pane=pane, chat_id=req_int("chat_id"),
+                owner_id=req_int("owner_id"),
+                generation=req_int("generation"),
+                baseline_hash=baseline, started=req_float("started"),
+                deadline=req_float("deadline"),
+                next_poll=self.clock(),  # check immediately on resume
+                last_hash=last_hash, stable=req_int("stable"),
+                changed=raw["changed"],
+                # Transcript is pane text, never persisted: a resumed
+                # result is honestly labelled truncated.
+                transcript_truncated=True)
+            if watch.stable < 0 or watch.generation < 0:
+                raise ValueError("negative")
+            return watch, raw["resume"], False
+        except Exception:
+            return None, False, True
+
+    def _send_resume_card(self, state: State,
+                          watch: AutoReplyWatch) -> None:
+        """Fresh Keep-waiting card after restart: the pre-restart
+        result card's button is dead (cards are memory-only), so a
+        restored timeout watch needs a new tappable card or it can
+        never resume. No pane text on this card."""
+        duration = max(0.0, self.clock() - watch.started)
+        card = ui.ResultCard(
+            pane_label=watch.pane, agent_label=self._agent_label,
+            outcome="timeout",
+            duration_label=f"{int(duration)}s",
+            duration_seconds=duration, summary_source="",
+            captured_label=self._hhmm(self.clock()),
+            truncation_note="Watch restored after relay restart; "
+                            "earlier captured output was not kept.")
+        try:
+            message_id = self._send_card(watch.chat_id, card.render())
+        except Exception:
+            # Card failed: auto-resume watching instead of stranding
+            # the watch with no way to resume it.
+            watch.started = self.clock()
+            watch.deadline = self.clock() + AUTO_REPLY_TIMEOUT_SECONDS
+            watch.next_poll = self.clock() + AUTO_REPLY_POLL_SECONDS
+            self._auto_reply, self._auto_reply_resume = watch, None
+            self._persist_watch()
+            return
+        self._result_cards[card.nonce] = (
+            card, message_id, self.clock() + 3600,
+            state.generation, watch.pane)
+
+    def startup_reconcile(self) -> None:
+        """After drop-pending at startup: resume/report the persisted
+        watch and tell the owner queued messages were dropped, so
+        silence is never ambiguous. Best-effort, never raises, and
+        notice-throttled so a crash loop cannot spam."""
+        try:
+            state = self.store.load()
+        except Exception:
+            return
+        watch, resume, corrupt = self._load_persisted_watch()
+        if not state.paired:
+            if watch is not None or corrupt:
+                self._clear_persisted_watch()  # unpaired while down
+            return
+        notice: Optional[str] = None
+        must_report = False  # lost/corrupt: never throttled away
+        resume_card_watch: Optional[AutoReplyWatch] = None
+        if watch is not None and not corrupt:
+            valid = (not state.paused
+                     and state.owner_id == watch.owner_id
+                     and state.chat_id == watch.chat_id
+                     and state.pane == watch.pane
+                     and state.generation == watch.generation)
+            if valid and resume:
+                self._auto_reply_resume = watch
+                resume_card_watch = watch
+                notice = ("Relay restarted. Previous watch had timed "
+                          "out; a fresh Keep waiting card follows. "
+                          "Messages sent while it was down were "
+                          "dropped — resend if needed.")
+            elif valid:
+                self._auto_reply = watch
+                notice = (f"Relay restarted — watch resumed (started "
+                          f"{self._hhmm(watch.started)}); result card "
+                          "will follow. Messages sent while it was "
+                          "down were dropped — resend if needed.")
+            else:
+                self._clear_persisted_watch()
+                must_report = True
+                notice = ("Relay restarted — previous watch was lost "
+                          "(state changed while it was down); "
+                          "/capture to see the pane. Messages sent "
+                          "while it was down were dropped — resend "
+                          "if needed.")
+            self.audit.record_best_effort(
+                "auto_reply",
+                outcome="resumed" if valid else "lost_on_restart",
+                generation=state.generation, pane=state.pane)
+        elif corrupt:
+            self._clear_persisted_watch()
+            must_report = True
+            notice = ("Relay restarted — previous watch record was "
+                      "corrupt and dropped; /capture to see the pane. "
+                      "Messages sent while it was down were dropped "
+                      "— resend if needed.")
+        else:
+            notice = ("Relay restarted. Messages sent while it was "
+                      "down were dropped — resend if needed.")
+        now = self.clock()
+        if not must_report and now - state.last_startup_notice_at \
+                < STARTUP_NOTICE_MIN_INTERVAL:
+            return  # crash-loop throttle (watch already resumed above)
+        try:
+            self._reply(state.chat_id, notice)
+        except Exception:
+            return
+        if resume_card_watch is not None:
+            self._send_resume_card(state, resume_card_watch)
+        try:
+            fresh = self.store.load()
+            fresh.last_startup_notice_at = now
+            self.store.save(fresh)
+            state = fresh
+        except Exception:
+            pass
+        self._show_status(state, force=True)
+
+    def _drop_pending_with_retry(self) -> None:
+        """Drop queued updates at startup, retrying transient
+        Telegram failures with backoff instead of exiting into a
+        supervisor crash loop. 401/409 stay fatal."""
+        backoff = 1.0
+        while True:
+            try:
+                self.telegram.delete_webhook_drop_pending()
+                return
+            except TelegramError as exc:
+                if exc.code in (401, 409):
+                    raise MuseTGError(
+                        f"{exc} -- fatal: "
+                        + ("token revoked/invalid; re-run "
+                           "`muse-tg login`."
+                           if exc.code == 401 else
+                           "another poller owns this bot.")) from None
+                delay = exc.retry_after or backoff
+                print(f"muse-tg: {exc}; retrying in {delay:.0f}s",
+                      file=sys.stderr)
+            except MuseTGError as exc:
+                delay = backoff
+                print(f"muse-tg: {exc}; retrying in {delay:.0f}s",
+                      file=sys.stderr)
+            self.sleeper(delay)
+            backoff = min(backoff * 2, 60.0)
 
     def _audit_refused(self, state: State, user_id: Optional[int]) -> None:
         now = self.clock()
@@ -1040,10 +1446,16 @@ class Daemon:
         if command in ("/help", "/start"):
             self._reply(chat_id, HELP_TEXT)
         elif command == "/status":
+            if state.pane:
+                self.audit.record_best_effort(
+                    "status_foreground", outcome="checked",
+                    generation=state.generation, pane=state.pane)
+                self._capture_foreground(state.pane)
+            detail = "\n".join(self._status_detail_lines(state))
             self._reply(chat_id,
                         f"paired: yes\npane: {state.pane or '(not set)'}\n"
                         f"paused: {state.paused}\n"
-                        f"pending approval: {self.pending is not None}\n"
+                        f"{detail}\n"
                         f"generation: {state.generation}")
             self._show_status(state, force=True, create_if_missing=True)
         elif command == "/capture":
@@ -1110,6 +1522,11 @@ class Daemon:
             self._reply(chat_id, "Unknown command.\n" + HELP_TEXT)
         return True
 
+    @staticmethod
+    def _screen_truncation_note(cleaned: str) -> str:
+        return ("Last screen only — earlier output may have "
+                "scrolled off (capture is screen, not scrollback).")
+
     def _do_capture(self, state: State, chat_id: int) -> None:
         if not state.pane:
             self._reply(chat_id, "No pane set. Run `muse-tg set-pane <session>` on the PC.")
@@ -1129,25 +1546,41 @@ class Daemon:
                                  "Check `muse-tg doctor` on the PC.")
             return
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
+        self._last_foreground = ui.classify_foreground(cleaned)
+        self._last_foreground_at = self.clock()
+        self._last_pane_class = ui.classify_pane(cleaned)
+        raw = ui.tail_lines(
+            ui.clean_pane_text(sanitize_pane(screen)),
+            ui.RAW_TAIL_MAX)
         card = ui.ResultCard(
             pane_label=state.pane, agent_label=self._agent_label,
             outcome="capture", duration_label="", duration_seconds=0.0,
             summary_source=cleaned,
             captured_label=datetime.fromtimestamp(
                 self.clock(), timezone.utc).strftime("%H:%M UTC"),
-            raw_tail_text=ui.tail_lines(
-                ui.clean_pane_text(sanitize_pane(screen), dedupe=True),
-                ui.RAW_TAIL_DEFAULT))
-        message_id = self._send_card(chat_id, card.render())
+            raw_tail_text=raw,
+            raw_lines=len([l for l in raw.split("\n") if l.strip()]),
+            truncation_note=self._screen_truncation_note(cleaned))
+        try:
+            message_id = self._send_card(chat_id, card.render())
+        except Exception:
+            self.pending = None
+            self._reply(chat_id, "Approval card failed to send; "
+                                 "nothing typed. Send the text again.")
+            return True
         if message_id is None and not hasattr(self.telegram, "send_card"):
-            self._reply(chat_id, f"[{state.pane}]\n{cleaned or '(pane is blank)'}")
+            note = (f"\n⚠️ {card.truncation_note}"
+                    if card.truncation_note else "")
+            self._reply(chat_id,
+                        f"[{state.pane}]\n{cleaned or '(pane is blank)'}{note}")
             return
         # Prune expired result cards; raw toggle lives 1 hour.
         self._result_cards = {
             k: v for k, v in self._result_cards.items()
             if v[2] > self.clock()}
         self._result_cards[card.nonce] = (
-            card, message_id, self.clock() + 3600)
+            card, message_id, self.clock() + 3600,
+            state.generation, state.pane)
         self._show_status(state)
 
     # -- auto-reply (watch after approved send; one card, no spam) -----
@@ -1155,6 +1588,7 @@ class Daemon:
     def _cancel_auto_reply(self) -> None:
         self._auto_reply = None
         self._auto_reply_resume = None
+        self._clear_persisted_watch()
 
     def _start_auto_reply(self, state: State, chat_id: int,
                           owner_id: int, baseline: str) -> None:
@@ -1164,11 +1598,34 @@ class Daemon:
             generation=state.generation,
             baseline_hash=_sha256(baseline), started=now,
             deadline=now + AUTO_REPLY_TIMEOUT_SECONDS,
-            next_poll=now + AUTO_REPLY_POLL_SECONDS)
+            next_poll=now + AUTO_REPLY_POLL_SECONDS,
+            transcript=[l for l in baseline.split("\n") if l.strip()],
+            transcript_seeded=bool(baseline.strip()),
+            needs_rebaseline=not baseline.strip())
         self._auto_reply_resume = None
+        self._persist_watch()
         self.audit.record_best_effort(
             "auto_reply", outcome="watching",
             generation=state.generation, pane=state.pane)
+
+    def _stitch_watch(self, watch: AutoReplyWatch, screen: str,
+                      *, new_output: bool = True) -> None:
+        """Stitch this screen into the watch transcript before lines
+        scroll off. Memory-only, capped, gap/truncation labelled."""
+        lines = [l for l in ui.clean_pane_text(
+            sanitize_pane(screen)).split("\n") if l.strip()]
+        if watch.transcript_seeded and new_output:
+            # Baseline was only an anchor: drop it so a previous
+            # result's verdict cannot contaminate this summary/raw.
+            watch.transcript = []
+            watch.transcript_seeded = False
+        watch.transcript, gap = ui.stitch_lines(watch.transcript, lines)
+        watch.transcript_gap = watch.transcript_gap or gap
+        while (len(watch.transcript) > TRANSCRIPT_MAX_LINES
+               or sum(len(l) + 1 for l in watch.transcript)
+               > TRANSCRIPT_MAX_CHARS):
+            watch.transcript.pop(0)
+            watch.transcript_truncated = True
 
     def _poll_auto_reply(self) -> None:
         """Called from the poll loop (and tests). Never raises."""
@@ -1191,25 +1648,52 @@ class Daemon:
                 or state.generation != watch.generation):
             self._cancel_auto_reply()
             return
-        if now >= watch.deadline:
-            self._fire_auto_reply(state, watch, "timeout", "")
-            return
         watch.next_poll = now + AUTO_REPLY_POLL_SECONDS
         try:
             screen = self.bridge.capture(watch.pane)
         except Exception:
+            if now >= watch.deadline:
+                self._fire_auto_reply(state, watch, "timeout", "")
             return  # transient bridge failure: retry next poll
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
+        self._last_foreground = ui.classify_foreground(cleaned)
+        self._last_foreground_at = now
+        self._last_pane_class = ui.classify_pane(cleaned)
         digest = _sha256(cleaned)
+        if watch.needs_rebaseline:
+            # Baseline capture failed at send time: adopt this screen
+            # as baseline rather than firing on pre-existing output.
+            watch.needs_rebaseline = False
+            watch.baseline_hash = digest
+            watch.transcript = [l for l in cleaned.split("\n")
+                                if l.strip()]
+            watch.transcript_seeded = True
+            watch.transcript_truncated = True
+            watch.last_hash, watch.stable = digest, 1
+            self._persist_watch()
+            if now >= watch.deadline:
+                self._fire_auto_reply(state, watch, "timeout", screen)
+            return
+        self._stitch_watch(watch, screen,
+                           new_output=digest != watch.baseline_hash)
         if digest != watch.baseline_hash:
             watch.changed = True
-        if not watch.changed:
-            return  # pre-existing prompt/error must not fire
         if digest == watch.last_hash:
             watch.stable += 1
         else:
             watch.last_hash, watch.stable = digest, 1
+        self._persist_watch()  # restart resumes with current progress
         outcome = ui.classify_pane(cleaned)
+        if now >= watch.deadline:
+            # Finished while the relay was down (or exactly at the
+            # deadline) is Done/Waiting/Error, not Still working.
+            if watch.changed and outcome != "working":
+                self._fire_auto_reply(state, watch, outcome, screen)
+            else:
+                self._fire_auto_reply(state, watch, "timeout", screen)
+            return
+        if not watch.changed:
+            return  # pre-existing prompt/error must not fire
         if outcome == "working" or watch.stable < AUTO_REPLY_STABLE_POLLS:
             return
         self._fire_auto_reply(state, watch, outcome, screen)
@@ -1227,19 +1711,53 @@ class Daemon:
             except Exception:
                 screen = ""
         cleaned = ui.clean_pane_text(sanitize_pane(screen)) if screen else ""
+        if screen:
+            self._stitch_watch(
+                watch, screen,
+                new_output=_sha256(cleaned) != watch.baseline_hash)
+            self._last_foreground = ui.classify_foreground(cleaned)
+            self._last_foreground_at = self.clock()
+            self._last_pane_class = ui.classify_pane(cleaned)
+        self._last_result = (outcome, self.clock())
+        # Summary/raw come from the stitched transcript (periodic
+        # captures), not just the final screen, so a long review's
+        # grade/blockers survive scrolling. Waiting choices stay
+        # bound to the exact final screen hash below.
+        transcript = "\n".join(watch.transcript)
+        summary_source = transcript or cleaned
+        raw = ui.tail_lines(transcript, ui.RAW_TAIL_MAX) if transcript \
+            else ""
+        notes = []
+        if watch.transcript_gap:
+            notes.append("Some output scrolled between captures and "
+                         "is missing from the raw tail.")
+        if watch.transcript_truncated:
+            notes.append("Earlier output was truncated (watch "
+                         "restarted or transcript cap).")
+        if len(watch.transcript) > ui.RAW_TAIL_MAX:
+            notes.append(
+                f"Raw tail shows the latest {ui.RAW_TAIL_MAX} of "
+                f"{len(watch.transcript)} captured lines.")
+        if not transcript:
+            notes.append(self._screen_truncation_note(cleaned))
+        truncation = " ".join(notes)
         choices = (ui.detect_waiting_choices(cleaned)
                    if outcome == "waiting" else ())
         card = ui.ResultCard(
             pane_label=watch.pane, agent_label=self._agent_label,
             outcome=outcome,
             duration_label=f"{int(duration)}s", duration_seconds=duration,
-            summary_source=cleaned,
+            summary_source=summary_source,
             captured_label=datetime.fromtimestamp(
                 self.clock(), timezone.utc).strftime("%H:%M UTC"),
-            raw_tail_text=ui.tail_lines(
-                ui.clean_pane_text(sanitize_pane(screen), dedupe=True),
-                ui.RAW_TAIL_DEFAULT) if screen else "",
+            raw_tail_text=raw,
+            raw_lines=len([l for l in raw.split("\n") if l.strip()]),
+            raw_source_label="stitched captures, not scrollback",
+            truncation_note=truncation,
             waiting_choices=choices)
+        # Persist timeout-resume / clear finished watch before the
+        # card goes out, so a restart here cannot re-fire it.
+        self._persist_watch()
         # Audit before disclosure, fail-closed like /capture (F3):
         # the result card carries pane text to Telegram, so an
         # unwritable audit log suppresses the card. Watch is already
@@ -1250,16 +1768,27 @@ class Daemon:
                 generation=state.generation, pane=watch.pane)
         except MuseTGError:
             self._auto_reply_resume = None
+            self._clear_persisted_watch()
             self._show_status(state, force=True)
             return
         try:
             message_id = self._send_card(watch.chat_id, card.render())
         except Exception:
+            try:
+                self._reply(watch.chat_id,
+                            f"{outcome} on [{watch.pane}], but the "
+                            "result card failed to send; /capture to "
+                            "see the pane.")
+            except Exception:
+                pass
             return
         if message_id is None and not hasattr(self.telegram, "send_card"):
             try:
+                note = (f"\n⚠️ {truncation}" if truncation else "")
                 self._reply(watch.chat_id,
-                            f"{outcome}: [{watch.pane}]\n{cleaned}")
+                            f"{outcome}: [{watch.pane}]\n"
+                            f"{ui.tail_lines(summary_source, ui.RAW_TAIL_DEFAULT)}"
+                            f"{note}")
             except Exception:
                 pass
             return
@@ -1267,7 +1796,8 @@ class Daemon:
             k: v for k, v in self._result_cards.items()
             if v[2] > self.clock()}
         self._result_cards[card.nonce] = (
-            card, message_id, self.clock() + 3600)
+            card, message_id, self.clock() + 3600,
+            state.generation, watch.pane)
         # Bind tappable answers only when the card actually landed
         # with buttons; a plain-text fallback offers none.
         self._waiting_answer = None
@@ -1304,21 +1834,31 @@ class Daemon:
             return True
         self._cancel_auto_reply()  # new send supersedes prior watch
         self._waiting_answer = None  # manual text supersedes buttons
+        # Destination check: what is foreground right now? The card
+        # names it; Approve re-captures and compares (see callback).
+        _screen, _cleaned, info = self._capture_foreground(
+            state.pane, force=True)
+        self.audit.record_best_effort(
+            "foreground_check", outcome=info.kind,
+            generation=state.generation, pane=state.pane)
         nonce = secrets.token_urlsafe(12)
         self.pending = PendingApproval(
             nonce=nonce, text=text, text_hash=_sha256(text),
             pane=state.pane, generation=state.generation,
-            expires=self.clock() + APPROVAL_TTL_SECONDS)
+            expires=self.clock() + APPROVAL_TTL_SECONDS,
+            foreground_kind=info.kind, foreground_label=info.label)
         # Card nonce == daemon nonce: one binding, display from payload.
         card = ui.ApprovalCard(
             payload=text, pane_label=state.pane,
             expires_label="in 5 minutes",
-            verdict=ui.produce_verdict(text), nonce=nonce)
+            verdict=ui.produce_verdict(text), nonce=nonce,
+            foreground_kind=info.kind, foreground_label=info.label)
         message_id = self._send_card(chat_id, card.render())
         if message_id is None and not hasattr(self.telegram, "send_card"):
             self._reply(
                 chat_id,
                 f"Type into [{state.pane}] exactly this?\n\n{text}\n\n"
+                f"Foreground: {info.label} ({info.kind}). "
                 "Nothing is typed until you tap Approve. Expires in 5 minutes.",
                 buttons=[("Approve", f"a:{nonce}"), ("Deny", f"d:{nonce}")])
         self._approval_card, self._approval_message_id = card, message_id
@@ -1328,8 +1868,11 @@ class Daemon:
                               pane=state.pane, message_id=message_id)
         except MuseTGError:
             self.pending = None
-            self._approval_card = self._approval_message_id = None
-            raise
+            self._resolve_approval_card(chat_id, "superseded",
+                                        "(audit failed)")
+            self._reply(chat_id, "Audit log not writable; approval "
+                                 "discarded, nothing typed.")
+            return True
         self._show_status(state)
         return True
 
@@ -1340,6 +1883,10 @@ class Daemon:
         if len(text) > MAX_SEND_CHARS:
             return (f"Refusing {len(text)} chars (limit {MAX_SEND_CHARS}) so the "
                     "approval preview always shows the exact text.")
+        if len(ui.escape_html(text)) > 3000:
+            return ("Refusing text with too many HTML-special "
+                    "characters (& < >) for the approval preview to "
+                    "show the exact text; shorten it.")
         if "\n" in text or "\r" in text:
             return "Refusing multiline text: each line would execute separately."
         if _CONTROL_RE.search(text) or "\x1b" in text or "\t" in text:
@@ -1385,7 +1932,8 @@ class Daemon:
                 return self._handle_command(state, chat_id, "/resume", "/resume")
             elif nonce == "refresh":
                 self.telegram.answer_callback(callback_id, "Refreshed")
-                self._show_status(state, force=True)
+                self._show_status(state, force=True,
+                                  capture_foreground=True)
             else:
                 self.telegram.answer_callback(callback_id, "Unknown action")
             return True
@@ -1395,18 +1943,50 @@ class Daemon:
             self.telegram.answer_callback(
                 callback_id, ui.callback_toast(action, won=False, known=False))
             return True
-        card, message_id, _ = entry
+        card, message_id = entry[0], entry[1]
+        entry_generation = entry[3] if len(entry) > 3 else None
+        entry_pane = entry[4] if len(entry) > 4 else None
+        if action in ("r", "rn", "rp", "w") and (
+                entry_generation != state.generation
+                or entry_pane != state.pane or state.paused):
+            # Raw reveal / Keep waiting are bound to the security
+            # state the card was created in, like status buttons.
+            self.telegram.answer_callback(
+                callback_id, "Stale result card; /capture first.")
+            return True
+        if action in ("r", "rn", "rp"):
+            try:
+                self.audit.record(
+                    "capture", outcome="raw_reveal",
+                    generation=state.generation, pane=state.pane,
+                    message_id=message_id)
+            except MuseTGError:
+                self.telegram.answer_callback(
+                    callback_id, "Audit failed; raw tail not shown.")
+                return True
         if action == "r":
             self.telegram.answer_callback(
                 callback_id, "Hide tail" if card.raw_shown else "Raw tail")
             self._edit_card_best_effort(chat_id, message_id, card.toggle_raw())
+        elif action in ("rn", "rp"):
+            self.telegram.answer_callback(
+                callback_id,
+                "Next page" if action == "rn" else "Previous page")
+            self._edit_card_best_effort(
+                chat_id, message_id,
+                card.raw_next() if action == "rn" else card.raw_prev())
+        elif action == "noop":
+            self.telegram.answer_callback(
+                callback_id,
+                f"Raw tail page {card.raw_page + 1}/{len(card.raw_pages())}")
         elif action == "reply":
             self.telegram.answer_callback(callback_id, "Send your text")
             self._reply(chat_id, "Send text; it becomes a pending approval, "
                                  "nothing is typed until you tap Approve.")
         elif action == "w":
             watch = self._auto_reply_resume
-            if watch is None or self._auto_reply is not None:
+            if card.outcome != "timeout" or watch is None \
+                    or self._auto_reply is not None:
                 self.telegram.answer_callback(callback_id, "No watch to resume")
             else:
                 now = self.clock()
@@ -1417,6 +1997,7 @@ class Daemon:
                 # Keep changed/baseline: resumed watch must still not
                 # fire on the unchanged pre-send screen.
                 self._auto_reply, self._auto_reply_resume = watch, None
+                self._persist_watch()
                 self.telegram.answer_callback(callback_id, "Still watching")
         return True
 
@@ -1427,7 +2008,7 @@ class Daemon:
         entry = self._result_cards.get(nonce)
         if entry is None:
             return
-        card, message_id, _ = entry
+        card, message_id = entry[0], entry[1]
         if answered_label:
             card.answered_label = answered_label
         else:
@@ -1505,6 +2086,18 @@ class Daemon:
                 callback_id,
                 "Screen changed (stale card); nothing typed. /capture first.")
             return True
+        # Destination guard (defence in depth): a waiting answer must
+        # never land in a shell prompt, even if detection offered it.
+        if ui.classify_foreground(cleaned).kind == "shell":
+            self.audit.record_best_effort(
+                "waiting_answer", outcome="shell_foreground",
+                generation=fresh.generation, text=choice.text,
+                pane=pending.pane)
+            self._close_waiting_card(chat_id, pending.nonce)
+            self.telegram.answer_callback(
+                callback_id,
+                "Pane is at a shell prompt; nothing typed. /capture first.")
+            return True
         try:
             self.audit.record(
                 "waiting_answer", outcome="approved_intent",
@@ -1544,99 +2137,73 @@ class Daemon:
         self._show_status(fresh, force=True)
         return True
 
-    def _handle_callback(self, state: State, callback: dict) -> bool:
-        callback_id = callback.get("id")
-        sender = callback.get("from")
-        message = callback.get("message")
-        data = callback.get("data")
-        if not isinstance(callback_id, str) or not isinstance(sender, dict) \
-                or not isinstance(message, dict) or not isinstance(data, str):
-            return True
-        ids = self._sender({**message, "from": sender})
-        if ids is None:
-            return True
-        user_id, chat_id = ids
-        if not state.paired or user_id != state.owner_id or chat_id != state.chat_id:
-            self._audit_refused(state, user_id)
-            return True
-        action, _, nonce = data.partition(":")
-        if action == "ans":
-            return self._handle_waiting_answer(
-                state, callback_id, user_id, chat_id, nonce)
-        if action in ("ui", "r", "reply", "w"):
-            return self._handle_ui_callback(
-                state, callback_id, chat_id, action, nonce)
-        pending = self.pending
-        if pending is None or action not in ("a", "d", "e") or not hmac.compare_digest(
-                nonce.encode("utf-8", "replace"), pending.nonce.encode()):
-            # Stale button from chat history must not destroy the
-            # current pending approval.
-            self.telegram.answer_callback(callback_id, "No matching pending approval.")
-            return True
-        # Single-use: consume on match, before any outcome incl. failure.
-        self.pending = None
-        if self.clock() > pending.expires:
-            self.audit.record("approval", outcome="expired",
-                              generation=state.generation, text=pending.text,
-                              pane=pending.pane)
-            self._resolve_approval_card(chat_id, "expired")
-            self.telegram.answer_callback(callback_id, "Approval expired; send the text again.")
-            self._show_status(state, force=True)
-            return True
-        if action == "e":
-            # Edit never mutates the pending payload: consume it, mark
-            # superseded, next plain text creates a fresh approval/hash.
-            self.audit.record("approval", outcome="superseded_for_edit",
-                              generation=state.generation, text=pending.text,
-                              pane=pending.pane)
-            self._resolve_approval_card(chat_id, "superseded", "(edit)")
-            self.telegram.answer_callback(
-                callback_id, ui.callback_toast("e", won=True, known=True))
-            self._reply(chat_id, "Send replacement text; it becomes a new "
-                                 "pending approval.")
-            self._show_status(state, force=True)
-            return True
-        if action == "d":
-            self.audit.record("approval", outcome="denied",
-                              generation=state.generation, text=pending.text,
-                              pane=pending.pane)
-            edited = self._resolve_approval_card(chat_id, "denied")
-            self.telegram.answer_callback(callback_id, "Denied. Nothing typed.")
-            if not edited:
-                self._reply(chat_id, "Denied. Nothing typed.")
-            self._show_status(state, force=True)
-            return True
-        # Approve: re-read state immediately before typing so a local
-        # pause/unpair/pane-change since the preview wins.
-        fresh = self.store.load()
-        if (not fresh.paired or fresh.owner_id != user_id
-                or fresh.chat_id != chat_id or fresh.paused
-                or fresh.generation != pending.generation
-                or fresh.pane != pending.pane
-                or not hmac.compare_digest(_sha256(pending.text), pending.text_hash)):
-            self.audit.record("approval", outcome="invalidated",
-                              generation=fresh.generation, text=pending.text,
-                              pane=pending.pane)
-            self._resolve_approval_card(chat_id, "superseded", "(invalidated)")
-            self.telegram.answer_callback(
-                callback_id, "Approval invalidated by a state change; nothing typed.")
-            return True
-        self.audit.record("approval", outcome="approved_intent",
-                          generation=fresh.generation, text=pending.text,
-                          pane=pending.pane)  # fail-closed before typing
-        # Baseline screen so auto-reply never fires on a pre-existing
-        # prompt/error. Best-effort: failure = empty baseline, watch
-        # still requires changed+stable classification.
+    def _warn_override(self, pending: PendingApproval, chat_id: int,
+                       callback_id: str, info: ui.ForegroundInfo,
+                       generation: int) -> None:
+        """Arm the explicit override: nothing typed yet, pending
+        retained (same expiry), owner must tap Send anyway knowing
+        the destination. Deny on the warning uses the same nonce."""
+        pending.override_warned_kind = info.kind
+        pending.override_warned_label = info.label
+        self.audit.record_best_effort(
+            "approval", outcome="override_required",
+            generation=generation, text=pending.text, pane=pending.pane)
+        if info.kind == "shell":
+            destination = (f"Pane is at {info.label} (shell prompt), "
+                           "not an agent UI. This text would run as "
+                           "a shell command:")
+        else:
+            destination = ("Foreground is unknown — cannot tell what "
+                           "will receive this text:")
         try:
-            baseline = ui.clean_pane_text(
-                sanitize_pane(self.bridge.capture(pending.pane)))
+            self._reply(
+                chat_id,
+                f"⚠️ Nothing typed yet. {destination}\n\n{pending.text}\n\n"
+                "Tap Send anyway only if that destination is intended.",
+                buttons=[(f"⚠️ Send anyway to {info.label}",
+                          f"o:{pending.nonce}"),
+                         ("🚫 Deny", f"d:{pending.nonce}")])
         except Exception:
-            baseline = ""
+            # Owner never saw the warning: disarm, next Approve
+            # re-warns. An unseen override must never be tappable.
+            pending.override_warned_kind = None
+            pending.override_warned_label = ""
+            try:
+                self.telegram.answer_callback(
+                    callback_id, "Warning failed to send; nothing typed.")
+            except Exception:
+                pass
+            return
+        try:
+            self.telegram.answer_callback(
+                callback_id, "Destination warning — nothing typed yet.")
+        except Exception:
+            pass
+
+    def _deliver_approved(self, fresh: State, pending: PendingApproval,
+                          chat_id: int, user_id: int, callback_id: str,
+                          baseline: str, *, override: bool) -> bool:
+        try:
+            self.audit.record(
+                "approval",
+                outcome="override_approved_intent" if override
+                else "approved_intent",
+                generation=fresh.generation, text=pending.text,
+                pane=pending.pane)  # fail-closed before typing
+        except MuseTGError:
+            self._resolve_approval_card(chat_id, "superseded",
+                                        "(audit failed)")
+            self._notify_best_effort(
+                callback_id, chat_id, "Audit failed; nothing typed.",
+                "Audit log not writable; nothing typed. Fix the "
+                "audit log, then send the text again.")
+            self._show_status(fresh, force=True)
+            return True
         try:
             self.bridge.send(pending.pane, pending.text)
         except Exception as exc:
-            # Delivery may be partial/uncertain (bridge exit 5 semantics):
-            # never blind-retry, tell the owner to capture first.
+            # Delivery may be partial/uncertain (bridge exit 5
+            # semantics): never blind-retry, capture first.
             self.audit.record_best_effort(
                 "send", outcome="failed_or_uncertain",
                 generation=fresh.generation, text=pending.text,
@@ -1664,6 +2231,127 @@ class Daemon:
         self._show_status(fresh, force=True)
         return True
 
+    def _handle_callback(self, state: State, callback: dict) -> bool:
+        callback_id = callback.get("id")
+        sender = callback.get("from")
+        message = callback.get("message")
+        data = callback.get("data")
+        if not isinstance(callback_id, str) or not isinstance(sender, dict) \
+                or not isinstance(message, dict) or not isinstance(data, str):
+            return True
+        ids = self._sender({**message, "from": sender})
+        if ids is None:
+            return True
+        user_id, chat_id = ids
+        if not state.paired or user_id != state.owner_id or chat_id != state.chat_id:
+            self._audit_refused(state, user_id)
+            return True
+        action, _, nonce = data.partition(":")
+        if action == "ans":
+            return self._handle_waiting_answer(
+                state, callback_id, user_id, chat_id, nonce)
+        if action in ("ui", "r", "rn", "rp", "noop", "reply", "w"):
+            return self._handle_ui_callback(
+                state, callback_id, chat_id, action, nonce)
+        pending = self.pending
+        if pending is None or action not in ("a", "d", "e", "o") or not hmac.compare_digest(
+                nonce.encode("utf-8", "replace"), pending.nonce.encode()):
+            # Stale button from chat history must not destroy the
+            # current pending approval.
+            self.telegram.answer_callback(callback_id, "No matching pending approval.")
+            return True
+        if action == "o" and pending.override_warned_kind is None:
+            # Override button without a prior destination warning
+            # (stale/forged) never sends and does not consume.
+            self.telegram.answer_callback(
+                callback_id, "No destination warning to override.")
+            return True
+        if self.clock() > pending.expires:
+            self.pending = None
+            self.audit.record("approval", outcome="expired",
+                              generation=state.generation, text=pending.text,
+                              pane=pending.pane)
+            self._resolve_approval_card(chat_id, "expired")
+            self.telegram.answer_callback(callback_id, "Approval expired; send the text again.")
+            self._show_status(state, force=True)
+            return True
+        if action == "e":
+            self.pending = None
+            # Edit never mutates the pending payload: consume it, mark
+            # superseded, next plain text creates a fresh approval/hash.
+            self.audit.record("approval", outcome="superseded_for_edit",
+                              generation=state.generation, text=pending.text,
+                              pane=pending.pane)
+            self._resolve_approval_card(chat_id, "superseded", "(edit)")
+            self.telegram.answer_callback(
+                callback_id, ui.callback_toast("e", won=True, known=True))
+            self._reply(chat_id, "Send replacement text; it becomes a new "
+                                 "pending approval.")
+            self._show_status(state, force=True)
+            return True
+        if action == "d":
+            self.pending = None
+            self.audit.record("approval", outcome="denied",
+                              generation=state.generation, text=pending.text,
+                              pane=pending.pane)
+            edited = self._resolve_approval_card(chat_id, "denied")
+            self.telegram.answer_callback(callback_id, "Denied. Nothing typed.")
+            if not edited:
+                self._reply(chat_id, "Denied. Nothing typed.")
+            self._show_status(state, force=True)
+            return True
+        # Approve/override: re-read state immediately before typing
+        # so a local pause/unpair/pane-change since the preview wins.
+        fresh = self.store.load()
+        if (not fresh.paired or fresh.owner_id != user_id
+                or fresh.chat_id != chat_id or fresh.paused
+                or fresh.generation != pending.generation
+                or fresh.pane != pending.pane
+                or not hmac.compare_digest(_sha256(pending.text), pending.text_hash)):
+            self.pending = None
+            self.audit.record("approval", outcome="invalidated",
+                              generation=fresh.generation, text=pending.text,
+                              pane=pending.pane)
+            self._resolve_approval_card(chat_id, "superseded", "(invalidated)")
+            self.telegram.answer_callback(
+                callback_id, "Approval invalidated by a state change; nothing typed.")
+            return True
+        # Destination guard: re-capture foreground at tap time.
+        # Agent UI always receives; a shell receives in one tap only
+        # when the card already named that shell AND the text is
+        # shaped like an intentional shell command. Prose to a
+        # shell, a foreground that changed to a shell since the
+        # preview, and unknown/capture-failure all require the
+        # second explicit override tap.
+        _screen, baseline, info = self._capture_foreground(
+            pending.pane, force=True)
+        if action == "a":
+            needs_override = (
+                info.kind == "unknown"
+                or (info.kind == "shell"
+                    and (pending.foreground_kind != "shell"
+                         or not ui.looks_like_shell_command(pending.text))))
+            if needs_override:
+                self._warn_override(pending, chat_id, callback_id, info,
+                                    fresh.generation)
+                self._show_status(fresh, force=True)
+                return True
+        else:  # override tap: destination must match the warning
+            warned_kind = pending.override_warned_kind
+            warned_label = pending.override_warned_label
+            if info.kind != "agent" and (
+                    info.kind != warned_kind
+                    or (info.kind == "shell" and info.label != warned_label)):
+                self._warn_override(pending, chat_id, callback_id, info,
+                                    fresh.generation)
+                self._show_status(fresh, force=True)
+                return True
+        # Single-use: consume before typing, incl. send failure.
+        self.pending = None
+        return self._deliver_approved(
+            fresh, pending, chat_id, user_id, callback_id, baseline,
+            override=(action == "o"))
+
     def _notify_best_effort(self, callback_id: str, chat_id: int,
                             toast: str, message: str) -> None:
         """After typing, a Telegram notification failure must not crash
@@ -1686,8 +2374,9 @@ class Daemon:
                 "another muse-tg daemon is already running; refusing to "
                 "start a second poller") from None
         try:
-            self.telegram.delete_webhook_drop_pending()
+            self._drop_pending_with_retry()
             self.offset = 0  # see __init__: persisted offsets go deaf
+            self.startup_reconcile()
             backoff = 1.0
             while True:
                 if self.token_path is not None and not self.token_path.exists():
@@ -1712,13 +2401,13 @@ class Daemon:
                     delay = exc.retry_after or backoff
                     print(f"muse-tg: {exc}; retrying in {delay:.0f}s",
                           file=sys.stderr)
-                    time.sleep(delay)
+                    self.sleeper(delay)
                     backoff = min(backoff * 2, 60.0)
                     continue
                 except MuseTGError as exc:
                     print(f"muse-tg: {exc}; retrying in {backoff:.0f}s",
                           file=sys.stderr)
-                    time.sleep(backoff)
+                    self.sleeper(backoff)
                     backoff = min(backoff * 2, 60.0)
                     continue
                 for update in updates:
