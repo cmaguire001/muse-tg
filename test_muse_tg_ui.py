@@ -684,6 +684,84 @@ class ResultPagingTest(unittest.TestCase):
         labels = [b[0] for row in card.render().buttons for b in row]
         self.assertIn("Next ➡️", labels)
 
+    def test_done_full_output_pages_all_captured_lines(self):
+        full = "\n".join(f"finding {i} " + "x" * 80
+                         for i in range(1, 181))
+        raw = "\n".join(full.split("\n")[-100:])
+        card = ResultCard(
+            pane_label="s", agent_label="a", outcome="done",
+            duration_label="1s", duration_seconds=1,
+            summary_source="Grade: B+ fix-first. Ship call: fix.",
+            raw_tail_text=raw, raw_lines=100,
+            full_output_text=full, full_lines=180)
+        labels = [b[0] for row in card.render().buttons for b in row]
+        self.assertIn("📄 Full output", labels)
+        card.toggle_full()
+        seen = []
+        while True:
+            rendered = card.render()
+            self.assertLessEqual(len(rendered.text), 4096)
+            seen.append(rendered.text)
+            if f"page {len(card.full_pages())}/{len(card.full_pages())}" \
+                    in rendered.text:
+                break
+            card.raw_next()  # paging follows the shown mode
+        joined = "\n".join(seen)
+        self.assertIn("Full output · 180 captured lines", joined)
+        self.assertIn("finding 1 ", joined)
+        self.assertIn("finding 180 ", joined)
+        # Switching to Raw tail shows only its latest-100 slice and
+        # does not lose the full-output page position.
+        full_page = card.full_page
+        card.toggle_raw()
+        self.assertIn("Raw tail · 100 lines", card.render().text)
+        self.assertNotIn("finding 1 ", card.render().text)
+        card.toggle_full()
+        self.assertEqual(card.full_page, full_page)
+        card.toggle_full()
+        self.assertNotIn("Full output ·", card.render().text)
+
+    def test_full_output_escape_heavy_page_fits_telegram(self):
+        full = "\n".join(f"<finding & {i}> " + "&<>" * 30
+                         for i in range(120))
+        card = ResultCard(
+            pane_label="session:00000000-0000-4000-8000-000000000000",
+            agent_label="DeepSeek", outcome="done",
+            duration_label="291s", duration_seconds=291,
+            summary_source=("Grade: B+ fix-first " + "&" * 300
+                            + ". Finding " + "&& " * 100 + "here."),
+            raw_tail_text=full, raw_lines=100,
+            full_output_text=full, full_lines=120, full_shown=True,
+            truncation_note=("Some output scrolled between captures "
+                             "and is missing from the captured output. "
+                             "Earlier output was truncated. Raw tail "
+                             "shows the latest 100 of 120 captured "
+                             "lines; Full output has all 120."))
+        for _ in range(len(card.full_pages())):
+            text = card.render().text
+            self.assertLessEqual(
+                len(text.encode("utf-16-le")) // 2, 4096)
+            card.raw_next()
+        # Astral emoji count double in UTF-16 units.
+        card.full_output_text = "\n".join(
+            "🧪🔬 finding " + "🧪" * 60 for _ in range(120))
+        card.full_page = 0
+        for _ in range(len(card.full_pages())):
+            text = card.render().text
+            self.assertLessEqual(
+                len(text.encode("utf-16-le")) // 2, 4096)
+            card.raw_next()
+
+    def test_full_output_button_done_only(self):
+        for outcome in ("capture", "waiting", "error", "timeout"):
+            card = ResultCard(
+                pane_label="s", agent_label="a", outcome=outcome,
+                duration_label="1s", duration_seconds=1,
+                summary_source="x", raw_tail_text="x", raw_lines=1,
+                full_output_text="x", full_lines=1)
+            labels = [b[0] for row in card.render().buttons for b in row]
+            self.assertNotIn("📄 Full output", labels, outcome)
+
     def test_status_detail_lines_rendered_escaped(self):
         card = render_status_card(
             pane_label="s", agent_label="a", state=PaneState.WORKING,

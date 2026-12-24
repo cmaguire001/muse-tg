@@ -1869,6 +1869,88 @@ class RawPagingCallbackTest(unittest.TestCase):
         self.assertIn("page 1/", h.telegram.edits[-1][2].text)
 
 
+class FullOutputCallbackTest(unittest.TestCase):
+    def test_done_full_output_beyond_raw_tail_cap(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        # Realistic 40-line capture windows stitching past the
+        # 100-line raw-tail cap.
+        for start, end in ((1, 39), (30, 68), (59, 97), (88, 126),
+                           (117, 155), (146, 184)):
+            tail = (["PS C:\\scratch> "] if end == 184
+                    else [f"working {end}"])
+            h.bridge.screen = "\n".join(
+                [f"finding line {i} " + "x" * 40
+                 for i in range(start, end + 1)] + tail)
+            for _ in range(2 if end == 184 else 1):
+                h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+                h.daemon._poll_auto_reply()
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertIn("Full output has all", h.telegram.last_text)
+        card = h.telegram.cards[-1][1]
+        buttons = [b for row in card.buttons for b in row]
+        full = [d for label, d in buttons
+                if label == "📄 Full output"][0]
+        h.tap(full)
+        seen = [h.telegram.edits[-1][2].text]
+        for _ in range(20):
+            buttons = [b for row in h.telegram.edits[-1][2].buttons
+                       for b in row]
+            nxt = [d for label, d in buttons
+                   if label.startswith("Next")]
+            if not nxt or "finding line 184 " in seen[-1]:
+                break
+            h.tap(nxt[0])
+            seen.append(h.telegram.edits[-1][2].text)
+        joined = "\n".join(seen)
+        self.assertIn("finding line 1 ", joined)
+        self.assertIn("finding line 184 ", joined)
+        self.assertIn("captured lines", joined)
+        # Full reveal is generation/pause-bound like Raw tail.
+        state = h.state()
+        state.paused = True
+        state.bump()
+        h.store.save(state)
+        edits = len(h.telegram.edits)
+        h.tap(full)
+        self.assertEqual(len(h.telegram.edits), edits)
+        self.assertIn("Stale", h.telegram.callbacks[-1][1])
+
+    def test_full_edit_failure_reverts_state_and_toasts_truth(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review")
+        h.approve()
+        h.bridge.screen = "Grade: A ship it\nPS C:\\scratch> "
+        for _ in range(2):
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+        card = h.telegram.cards[-1][1]
+        buttons = [b for row in card.buttons for b in row]
+        full = [d for label, d in buttons
+                if label == "📄 Full output"][0]
+
+        def failing_edit(*args):
+            raise RuntimeError("telegram rejected")
+        h.telegram.edit_card = failing_edit
+        h.tap(full)
+        self.assertIn("Couldn't update", h.telegram.callbacks[-1][1])
+        entry = next(iter(h.daemon._result_cards.values()))
+        self.assertFalse(entry[0].full_shown)
+
+    def test_forged_full_on_capture_card_no_reveal(self):
+        h = Harness()
+        h.bridge.screen = "line1\nline2\n"
+        h.msg("/capture")
+        nonce = h.pending_buttons()[0][1].split(":", 1)[1]
+        edits = len(h.telegram.edits)
+        h.tap(f"f:{nonce}")
+        self.assertEqual(len(h.telegram.edits), edits)
+        self.assertIn("No full output", h.telegram.callbacks[-1][1])
+
+
 class ReviewFixDaemonTest(unittest.TestCase):
     def test_escape_heavy_text_refused_exact_preview(self):
         h = Harness()

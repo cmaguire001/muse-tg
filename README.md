@@ -63,7 +63,11 @@ daemon.** No topics, no multi-agent queue, no service install.
    working. Periodic captures are stitched into a
    memory-only transcript before lines scroll off, so a long
    review's grade/blockers survive in the summary and raw tail;
-   gaps/truncation are labelled, never silent. No passive mirroring
+   gaps/truncation are labelled, never silent. A Done card also
+   carries a Full output toggle paging through every captured
+   transcript line (Raw tail stays the latest 100); full output is
+   still bounded by the transcript cap and any gap/restart
+   truncation stays labelled on the card. No passive mirroring
    beyond this single post-send watch.
 5. Waiting-answer buttons: a waiting card whose prompt is a [y/n]
    question or a numbered menu at the screen tail carries tappable
@@ -212,7 +216,7 @@ and leaves it paused.
   anything consequential.
 - **Audit:** hash-only JSONL in `~/.muse-tg/audit.jsonl` plus the
   bridge's own send audit. No message or pane text is ever logged.
-  Typing, `/capture`, auto-reply result cards, and raw-tail reveals
+  Typing, `/capture`, auto-reply result cards, and raw/full-output reveals
   fail closed if the audit log is not writable (nothing typed /
   card suppressed, never sent unaudited). Internal foreground and
   status captures disclose derived labels (shell/agent/watch state)
@@ -289,7 +293,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-200 offline tests: pairing window/attempts/expiry, owner-only silence,
+209 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -300,7 +304,7 @@ waiting-answer buttons, stale status-button generation binding,
 shell-foreground guard + override, watch persistence/restart
 reconciliation, status headline/working-vs-quiet/foreground
 detail, capture
-truncation labelling, transcript stitching, raw-tail paging.
+truncation labelling, transcript stitching, raw/full-output paging.
 
 ## License
 

@@ -2665,14 +2665,16 @@ class Daemon:
         notes = []
         if watch.transcript_gap:
             notes.append("Some output scrolled between captures and "
-                         "is missing from the raw tail.")
+                         "is missing from the captured output.")
         if watch.transcript_truncated:
             notes.append("Earlier output was truncated (watch "
                          "restarted or transcript cap).")
         if len(watch.transcript) > ui.RAW_TAIL_MAX:
-            notes.append(
-                f"Raw tail shows the latest {ui.RAW_TAIL_MAX} of "
-                f"{len(watch.transcript)} captured lines.")
+            note = (f"Raw tail shows the latest {ui.RAW_TAIL_MAX} of "
+                    f"{len(watch.transcript)} captured lines")
+            if outcome == "done":
+                note += f"; Full output has all {len(watch.transcript)}"
+            notes.append(note + ".")
         if not transcript:
             notes.append(self._screen_truncation_note(cleaned))
         truncation = " ".join(notes)
@@ -2687,6 +2689,10 @@ class Daemon:
                 self.clock(), timezone.utc).strftime("%H:%M UTC"),
             raw_tail_text=raw,
             raw_lines=len([l for l in raw.split("\n") if l.strip()]),
+            # Done only: all captured lines, paged. Other outcomes
+            # keep Raw tail (waiting choices stay screen-bound).
+            full_output_text=transcript if outcome == "done" else "",
+            full_lines=len(watch.transcript) if outcome == "done" else 0,
             raw_source_label="stitched captures, not scrollback",
             truncation_note=truncation,
             waiting_choices=choices)
@@ -2881,7 +2887,7 @@ class Daemon:
         card, message_id = entry[0], entry[1]
         entry_generation = entry[3] if len(entry) > 3 else None
         entry_pane = entry[4] if len(entry) > 4 else None
-        if action in ("r", "rn", "rp", "w") and (
+        if action in ("r", "f", "rn", "rp", "w") and (
                 entry_generation != state.generation
                 or entry_pane != state.pane or state.paused):
             # Raw reveal / Keep waiting are bound to the security
@@ -2889,31 +2895,68 @@ class Daemon:
             self.telegram.answer_callback(
                 callback_id, "Stale result card; /capture first.")
             return True
-        if action in ("r", "rn", "rp"):
+        if action == "f" and (card.outcome != "done"
+                              or not card.full_output_text):
+            self.telegram.answer_callback(
+                callback_id, "No full output on this card.")
+            return True
+        if action in ("rn", "rp"):
+            if not (card.raw_shown or card.full_shown):
+                self.telegram.answer_callback(
+                    callback_id, "Open Raw tail or Full output first.")
+                return True
+            page = card.shown_page
+            last = len(card.shown_pages()) - 1
+            if (action == "rn" and page >= last) or \
+                    (action == "rp" and page <= 0):
+                self.telegram.answer_callback(
+                    callback_id,
+                    "Last page" if action == "rn" else "First page")
+                return True
+        if action in ("r", "f", "rn", "rp"):
+            outcome = {
+                "r": "raw_hide" if card.raw_shown else "raw_reveal",
+                "f": "full_hide" if card.full_shown else "full_reveal",
+                "rn": "output_page", "rp": "output_page",
+            }[action]
             try:
                 self.audit.record(
-                    "capture", outcome="raw_reveal",
+                    "capture", outcome=outcome,
                     generation=state.generation, pane=state.pane,
                     message_id=message_id)
             except MuseTGError:
                 self.telegram.answer_callback(
-                    callback_id, "Audit failed; raw tail not shown.")
+                    callback_id, "Audit failed; output not shown.")
                 return True
-        if action == "r":
-            self.telegram.answer_callback(
-                callback_id, "Hide tail" if card.raw_shown else "Raw tail")
-            self._edit_card_best_effort(chat_id, message_id, card.toggle_raw())
-        elif action in ("rn", "rp"):
-            self.telegram.answer_callback(
-                callback_id,
-                "Next page" if action == "rn" else "Previous page")
-            self._edit_card_best_effort(
-                chat_id, message_id,
-                card.raw_next() if action == "rn" else card.raw_prev())
+        if action in ("r", "f", "rn", "rp"):
+            # Edit first, toast the truth: a failed edit (e.g.
+            # Telegram rejects) must not leave in-memory shown/page
+            # state diverged from the visible message.
+            snapshot = (card.raw_shown, card.full_shown,
+                        card.raw_page, card.full_page)
+            if action == "r":
+                rendered, toast = card.toggle_raw(), (
+                    "Hide tail" if snapshot[0] else "Raw tail")
+            elif action == "f":
+                rendered, toast = card.toggle_full(), (
+                    "Hide full" if snapshot[1] else "Full output")
+            elif action == "rn":
+                rendered, toast = card.raw_next(), "Next page"
+            else:
+                rendered, toast = card.raw_prev(), "Previous page"
+            if self._edit_card_best_effort(chat_id, message_id, rendered):
+                self.telegram.answer_callback(callback_id, toast)
+            else:
+                (card.raw_shown, card.full_shown,
+                 card.raw_page, card.full_page) = snapshot
+                self.telegram.answer_callback(
+                    callback_id,
+                    "Couldn't update the card; try /capture.")
         elif action == "noop":
             self.telegram.answer_callback(
                 callback_id,
-                f"Raw tail page {card.raw_page + 1}/{len(card.raw_pages())}")
+                f"{'Full output' if card.full_shown else 'Raw tail'} "
+                f"page {card.shown_page + 1}/{len(card.shown_pages())}")
         elif action == "reply":
             self.telegram.answer_callback(callback_id, "Send your text")
             self._reply(chat_id, "Send text; it becomes a pending approval, "
@@ -3203,7 +3246,7 @@ class Daemon:
         if action == "ans":
             return self._handle_waiting_answer(
                 state, callback_id, user_id, chat_id, nonce)
-        if action in ("ui", "r", "rn", "rp", "noop", "reply", "w"):
+        if action in ("ui", "r", "f", "rn", "rp", "noop", "reply", "w"):
             return self._handle_ui_callback(
                 state, callback_id, chat_id, action, nonce)
         pending = self.pending

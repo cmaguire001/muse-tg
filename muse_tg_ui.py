@@ -98,6 +98,11 @@ def escape_html(text: str) -> str:
     return html.escape(text, quote=False)
 
 
+def utf16_len(text: str) -> int:
+    """Telegram's 4096 limit counts UTF-16 code units, not chars."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def truncate_chars(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -388,14 +393,16 @@ def extract_summary(cleaned: str, *, agent_label: str) -> str:
     original order. A sentence too long to fit is skipped, not cut;
     if nothing complete fits, say so and point at Raw tail (which
     always carries the full output unchanged). Never invents text."""
-    budget = SUMMARY_MAX_CHARS - len(agent_label) - 12
+    # Budget on the ESCAPED form: & < > expand 4-5x, and the card
+    # limit applies to what Telegram receives, not the source.
+    budget = SUMMARY_MAX_CHARS - len(escape_html(agent_label)) - 12
     candidates: list[tuple[int, int, str, bool]] = []  # score,pos,text,verdict
     pos = 0
     for text, bullet in _summary_units(cleaned):
         for match in _SUMMARY_SENTENCE_RE.finditer(text):
             sentence = " ".join(match.group().split())
             pos += 1
-            if len(sentence) < 8 or len(sentence) > budget:
+            if len(sentence) < 8 or len(escape_html(sentence)) > budget:
                 continue
             if sentence.endswith((",", ":", ";")):
                 continue  # fragment, not a complete unit
@@ -416,7 +423,7 @@ def extract_summary(cleaned: str, *, agent_label: str) -> str:
             candidates, key=lambda c: -c[0]):
         if len(selected) >= 4:
             break
-        cost = len(sentence) + 3  # bullet marker + newline
+        cost = len(escape_html(sentence)) + 3  # bullet + newline
         if used + cost > budget:
             continue
         norm = re.sub(r"\W+", " ", sentence.lower()).strip()
@@ -522,9 +529,16 @@ class ResultCard:
     duration_seconds: float
     summary_source: str  # cleaned pane text (untrusted)
     captured_label: str = ""
-    raw_tail_text: str = ""  # cleaned, deduped
+    raw_tail_text: str = ""  # cleaned, deduped, latest RAW_TAIL_MAX
     raw_lines: int = RAW_TAIL_DEFAULT
     raw_shown: bool = False
+    # Done cards only: every captured transcript line (still bounded
+    # by the watch transcript cap; gaps/truncation stay labelled in
+    # truncation_note). Memory-only via the daemon's result-card map.
+    full_output_text: str = ""
+    full_lines: int = 0
+    full_shown: bool = False
+    full_page: int = 0
     waiting_choices: tuple[WaitingChoice, ...] = ()
     answered_label: str = ""  # set once; buttons never resurrect
     # Honest truncation labelling: capture is a screen, not
@@ -539,26 +553,93 @@ class ResultCard:
         return (self.outcome in ("error", "waiting")
                 or self.duration_seconds > RESULT_NOTIFY_SECONDS)
 
-    def raw_pages(self) -> list[str]:
-        """Split raw text into Telegram-sized pages by line, so long
+    def _head_body(self) -> tuple[str, str]:
+        pane = truncate_chars(self.pane_label, 100)
+        duration = truncate_chars(self.duration_label, 20)
+        if self.outcome == "done":
+            head = f"✅ Done · {duration} · {pane}"
+            body = extract_summary(self.summary_source,
+                                   agent_label=self.agent_label)
+        elif self.outcome == "error":
+            head = f"🔴 Error · {duration} · {pane}"
+            first = next((l.strip() for l in
+                          self.summary_source.split("\n") if l.strip()),
+                         "unknown error")
+            body = f"<code>{escape_html(truncate_chars(first, 200))}</code>"
+        elif self.outcome == "waiting":
+            head = f"🟠 Waiting for you · {duration} · {pane}"
+            body = extract_summary(self.summary_source,
+                                   agent_label=self.agent_label)
+            if self.answered_label:
+                body += ("\n✅ Answered: " + escape_html(
+                    truncate_chars(self.answered_label, 80)))
+            elif self.waiting_choices:
+                body += ("\nTap a choice to type it exactly "
+                         "(expires in 5 minutes).")
+        elif self.outcome == "capture":
+            head = f"📄 Capture · {pane}"
+            body = extract_summary(self.summary_source,
+                                   agent_label=self.agent_label)
+        elif self.outcome == "timeout":
+            head = f"🟡 Still working after {duration} · {pane}"
+            body = "Not done yet — keep waiting or check the raw tail."
+        else:
+            raise ValueError(self.outcome)
+        return head, body
+
+    def _prefix(self) -> str:
+        head, body = self._head_body()
+        text = f"{escape_html(head)}\n{body}"
+        if self.truncation_note:
+            text += "\n⚠️ " + escape_html(
+                truncate_chars(self.truncation_note, 500))
+        return text
+
+    def _header(self, page: int, pages: int) -> str:
+        if self.full_shown:
+            title = f"Full output · {self.full_lines} captured lines"
+        else:
+            title = f"Raw tail · {self.raw_lines} lines"
+        page_note = f" · page {page + 1}/{pages}" if pages > 1 else ""
+        captured = escape_html(truncate_chars(self.captured_label, 60))
+        source = escape_html(truncate_chars(self.raw_source_label, 60))
+        return f"{title}{page_note} · {captured} ({source})"
+
+    def _overhead_utf16(self) -> int:
+        """Actual rendered overhead around a page body, worst-case
+        header (either mode, 3-digit page numbers) included."""
+        titles = (f"Full output · {self.full_lines} captured lines",
+                  f"Raw tail · {self.raw_lines} lines")
+        header = (max(titles, key=len) + " · page 999/999 · "
+                  + escape_html(truncate_chars(self.captured_label, 60))
+                  + " (" + escape_html(
+                      truncate_chars(self.raw_source_label, 60)) + ")")
+        return utf16_len(self._prefix() + "\n\n" + header
+                         + "\n<pre></pre>")
+
+    def _pages(self, text: str) -> list[str]:
+        """Split text into Telegram-sized pages by line, so long
         output pages through with Next/Prev instead of being middle-
-        truncated away. A single over-long line is hard-truncated
-        with a marker (the only lossy case, and it is labelled)."""
-        budget = TELEGRAM_LIMIT - 900  # head + summary + header room
+        truncated away. Budget is UTF-16 units of the ESCAPED text
+        against the actual card overhead, so escape-heavy summaries
+        and astral emoji cannot push the render past 4096. A single
+        over-long line is hard-truncated with a marker (the only
+        lossy case, and it is labelled)."""
+        budget = max(200, TELEGRAM_LIMIT - self._overhead_utf16())
         pages: list[str] = []
         current: list[str] = []
         used = 0
-        for line in self.raw_tail_text.split("\n"):
+        for line in text.split("\n"):
             shown = line
-            if len(escape_html(shown)) > budget:
+            if utf16_len(escape_html(shown)) > budget:
                 # Shrink on the escaped form: & < > expand, slicing
                 # escaped HTML can split an entity.
                 keep = budget // 2
-                while keep > 0 and len(escape_html(shown[:keep])) \
-                        > budget - 30:
+                while keep > 0 and utf16_len(
+                        escape_html(shown[:keep])) > budget - 30:
                     keep = int(keep * 0.8)
                 shown = shown[:keep] + " […line truncated…]"
-            cost = len(escape_html(shown)) + 1
+            cost = utf16_len(escape_html(shown)) + 1
             if current and used + cost > budget:
                 pages.append("\n".join(current))
                 current, used = [], 0
@@ -568,60 +649,54 @@ class ResultCard:
             pages.append("\n".join(current))
         return pages
 
-    def _raw_block(self) -> str:
-        pages = self.raw_pages()
-        self.raw_page = max(0, min(self.raw_page, len(pages) - 1))
-        page_note = (f" · page {self.raw_page + 1}/{len(pages)}"
-                     if len(pages) > 1 else "")
-        header = (f"Raw tail · {self.raw_lines} lines{page_note} · "
-                  f"{self.captured_label} ({self.raw_source_label})")
-        return f"{header}\n<pre>{escape_html(pages[self.raw_page])}</pre>"
+    def raw_pages(self) -> list[str]:
+        return self._pages(self.raw_tail_text)
+
+    def full_pages(self) -> list[str]:
+        return self._pages(self.full_output_text)
+
+    def shown_pages(self) -> list[str]:
+        """Pages for whichever output mode is currently shown."""
+        return self.full_pages() if self.full_shown else self.raw_pages()
+
+    @property
+    def shown_page(self) -> int:
+        return self.full_page if self.full_shown else self.raw_page
+
+    def _shown_block(self) -> str:
+        pages = self.shown_pages()
+        if self.full_shown:
+            self.full_page = max(0, min(self.full_page, len(pages) - 1))
+            page = self.full_page
+        else:
+            self.raw_page = max(0, min(self.raw_page, len(pages) - 1))
+            page = self.raw_page
+        header = self._header(page, len(pages))
+        return f"{header}\n<pre>{escape_html(pages[page])}</pre>"
 
     def raw_next(self) -> Card:
-        self.raw_page = min(self.raw_page + 1, len(self.raw_pages()) - 1)
-        self.raw_shown = True
+        # Legacy name: pages whichever mode is shown (raw or full).
+        if self.full_shown:
+            self.full_page = min(self.full_page + 1,
+                                 len(self.full_pages()) - 1)
+        else:
+            self.raw_page = min(self.raw_page + 1,
+                                len(self.raw_pages()) - 1)
+            self.raw_shown = True
         return self.render()
 
     def raw_prev(self) -> Card:
-        self.raw_page = max(self.raw_page - 1, 0)
-        self.raw_shown = True
+        if self.full_shown:
+            self.full_page = max(self.full_page - 1, 0)
+        else:
+            self.raw_page = max(self.raw_page - 1, 0)
+            self.raw_shown = True
         return self.render()
 
     def render(self) -> Card:
-        if self.outcome == "done":
-            head = f"✅ Done · {self.duration_label} · {self.pane_label}"
-            body = extract_summary(self.summary_source,
-                                   agent_label=self.agent_label)
-        elif self.outcome == "error":
-            head = f"🔴 Error · {self.duration_label} · {self.pane_label}"
-            first = next((l.strip() for l in
-                          self.summary_source.split("\n") if l.strip()),
-                         "unknown error")
-            body = f"<code>{escape_html(truncate_chars(first, 200))}</code>"
-        elif self.outcome == "waiting":
-            head = f"🟠 Waiting for you · {self.duration_label} · {self.pane_label}"
-            body = extract_summary(self.summary_source,
-                                   agent_label=self.agent_label)
-            if self.answered_label:
-                body += f"\n✅ Answered: {escape_html(self.answered_label)}"
-            elif self.waiting_choices:
-                body += ("\nTap a choice to type it exactly "
-                         "(expires in 5 minutes).")
-        elif self.outcome == "capture":
-            head = f"📄 Capture · {self.pane_label}"
-            body = extract_summary(self.summary_source,
-                                   agent_label=self.agent_label)
-        elif self.outcome == "timeout":
-            head = (f"🟡 Still working after {self.duration_label} · "
-                    f"{self.pane_label}")
-            body = "Not done yet — keep waiting or check the raw tail."
-        else:
-            raise ValueError(self.outcome)
-        text = f"{escape_html(head)}\n{body}"
-        if self.truncation_note:
-            text += f"\n⚠️ {escape_html(self.truncation_note)}"
-        if self.raw_shown:
-            text += "\n\n" + self._raw_block()
+        text = self._prefix()
+        if self.raw_shown or self.full_shown:
+            text += "\n\n" + self._shown_block()
         buttons: ButtonRows = []
         if (self.outcome == "waiting" and self.waiting_choices
                 and not self.answered_label):
@@ -634,25 +709,41 @@ class ResultCard:
                 buttons.extend(
                     [(c.label, f"ans:{self.nonce}:{idx}")]
                     for idx, c in enumerate(self.waiting_choices))
-        buttons.append([
+        main_row = [
             ("📄 Raw tail" if not self.raw_shown else "📄 Hide tail",
              f"r:{self.nonce}"),
-            ("↩️ Reply", f"reply:{self.nonce}"),
-        ])
-        if self.raw_shown and len(self.raw_pages()) > 1:
-            page = max(0, min(self.raw_page, len(self.raw_pages()) - 1))
+        ]
+        if self.outcome == "done" and self.full_output_text:
+            main_row.append((
+                "📄 Full output" if not self.full_shown
+                else "📄 Hide full", f"f:{self.nonce}"))
+        main_row.append(("↩️ Reply", f"reply:{self.nonce}"))
+        buttons.append(main_row)
+        if (self.raw_shown or self.full_shown) \
+                and len(self.shown_pages()) > 1:
+            page = max(0, min(self.shown_page,
+                              len(self.shown_pages()) - 1))
             buttons.append([
                 ("⬅️ Prev", f"rp:{self.nonce}"),
-                (f"{page + 1}/{len(self.raw_pages())}", f"noop:{self.nonce}"),
+                (f"{page + 1}/{len(self.shown_pages())}",
+                 f"noop:{self.nonce}"),
                 ("Next ➡️", f"rn:{self.nonce}"),
             ])
         if self.outcome == "timeout":
-            buttons[-1].insert(0, ("⏳ Keep waiting", f"w:{self.nonce}"))
+            main_row.insert(0, ("⏳ Keep waiting", f"w:{self.nonce}"))
         return Card(text=text, buttons=buttons,
                     notify=self.notify)
 
     def toggle_raw(self) -> Card:
         self.raw_shown = not self.raw_shown
+        if self.raw_shown:
+            self.full_shown = False  # one output mode at a time
+        return self.render()
+
+    def toggle_full(self) -> Card:
+        self.full_shown = not self.full_shown
+        if self.full_shown:
+            self.raw_shown = False
         return self.render()
 
 
