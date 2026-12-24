@@ -200,6 +200,57 @@ class Slice3StatusCardTest(unittest.TestCase):
         self.assertIn("waiting-for-you", t.edited[0][2].text)
         self.assertEqual(mgr.show(c3), "unchanged")
 
+    def test_force_flush_supersedes_coalesced_no_resurrection(self):
+        # Coalesced working card, then a force-flushed pause/clear
+        # card: tick() must not flush the older card over it.
+        t, now = FakeTransport(), [1000.0]
+        mgr = StatusCardManager(t, 42, clock=lambda: now[0])
+        mgr.show(render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.IDLE,
+            updated_label="1"))
+        working = render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.WORKING,
+            updated_label="2",
+            detail_lines=("Last activity: SECRET compiling",))
+        self.assertEqual(mgr.show(working), "coalesced")
+        cleared = render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.PAUSED,
+            updated_label="3", paused=True, generation=None,
+            detail_lines=("Paused — status cleared",))
+        self.assertEqual(mgr.show(cleared, force=True), "edited")
+        now[0] += 60
+        self.assertFalse(mgr.tick())  # nothing stale left to flush
+        self.assertEqual(len(t.edited), 1)
+        self.assertIn("status cleared", t.edited[-1][2].text)
+        self.assertNotIn("SECRET", t.edited[-1][2].text)
+
+    def test_failed_force_flush_retries_newest_not_coalesced(self):
+        t, now = FakeTransport(), [1000.0]
+        mgr = StatusCardManager(t, 42, clock=lambda: now[0])
+        mgr.show(render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.IDLE,
+            updated_label="1"))
+        mgr.show(render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.WORKING,
+            updated_label="2",
+            detail_lines=("Last activity: SECRET compiling",)))
+        cleared = render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.PAUSED,
+            updated_label="3", paused=True, generation=None,
+            detail_lines=("Paused — status cleared",))
+        real_edit = t.edit
+
+        def boom(chat_id, message_id, card):
+            raise RuntimeError("telegram 429")
+        t.edit = boom
+        with self.assertRaises(RuntimeError):
+            mgr.show(cleared, force=True)
+        t.edit = real_edit
+        now[0] += 60
+        self.assertTrue(mgr.tick())
+        self.assertIn("status cleared", t.edited[-1][2].text)
+        self.assertNotIn("SECRET", t.edited[-1][2].text)
+
     def test_relay_down_stale_labelled(self):
         t, now = FakeTransport(), [0.0]
         mgr = StatusCardManager(t, 42, clock=lambda: now[0])
@@ -365,11 +416,70 @@ class HardeningTest(unittest.TestCase):
         mgr = StatusCardManager(transport, 1, lambda: 100.0)
         card = render_status_card(pane_label="s", agent_label="a",
                                   state=PaneState.IDLE, updated_label="now")
-        with self.assertRaises(RuntimeError):
-            mgr.show(card)
+        # Pin is best-effort: create lands despite the refusal.
+        self.assertEqual(mgr.show(card), "created")
         self.assertEqual(mgr.show(card, force=True), "unchanged")  # pin retried, card already current
         self.assertEqual(transport.pin_calls, 2)
         self.assertEqual(len(transport.pinned), 1)
+
+    def test_pin_failure_live_card_edit_still_lands(self):
+        class NoPin(FakeTransport):
+            def pin(self, chat_id, message_id):
+                raise RuntimeError("not enough rights to pin")
+        transport = NoPin()
+        now = [100.0]
+        mgr = StatusCardManager(transport, 1, lambda: now[0])
+        mgr.message_id = 555  # adopted live card, unpinned
+        card = render_status_card(
+            pane_label="s", agent_label="a", state=PaneState.PAUSED,
+            updated_label="now", paused=True, generation=None,
+            detail_lines=("Paused — status cleared",))
+        self.assertEqual(mgr.show(card, force=True), "edited")
+        self.assertEqual(transport.edited[-1][1], 555)
+        self.assertIn("status cleared", transport.edited[-1][2].text)
+
+    def test_adopted_dead_card_pin_not_found_recreates(self):
+        class DeadPin(FakeTransport):
+            def pin(self, chat_id, message_id):
+                if message_id == 555:
+                    raise RuntimeError(
+                        "Bad Request: message to pin not found")
+                super().pin(chat_id, message_id)
+        transport = DeadPin()
+        mgr = StatusCardManager(transport, 1, lambda: 100.0)
+        mgr.message_id = 555  # deleted while daemon was down
+        card = render_status_card(pane_label="s", agent_label="a",
+                                  state=PaneState.IDLE,
+                                  updated_label="now")
+        self.assertEqual(mgr.show(card, force=True), "created")
+        self.assertNotEqual(mgr.message_id, 555)
+        self.assertEqual(len(transport.sent), 1)
+        self.assertEqual(transport.pinned,
+                         [(1, mgr.message_id)])
+        # And it does not retry the dead pin on the next show.
+        self.assertEqual(mgr.show(card, force=True), "unchanged")
+
+    def test_tick_edit_not_found_recreates(self):
+        class DeadEdit(FakeTransport):
+            def edit(self, chat_id, message_id, card):
+                if message_id == 555:
+                    raise RuntimeError(
+                        "Bad Request: message to edit not found")
+                super().edit(chat_id, message_id, card)
+        transport = DeadEdit()
+        now = [100.0]
+        mgr = StatusCardManager(transport, 1, lambda: now[0])
+        mgr.message_id = 555
+        mgr._pinned = True
+        mgr._last_edit = 100.0
+        card = render_status_card(pane_label="s", agent_label="a",
+                                  state=PaneState.WORKING,
+                                  updated_label="now")
+        self.assertEqual(mgr.show(card), "coalesced")
+        now[0] += 60
+        self.assertTrue(mgr.tick())
+        self.assertNotEqual(mgr.message_id, 555)
+        self.assertEqual(len(transport.sent), 1)
 
 class ClassifyPaneTest(unittest.TestCase):
     def test_classify(self):
@@ -379,6 +489,33 @@ class ClassifyPaneTest(unittest.TestCase):
         self.assertEqual(classify_pane("Fix? [y/n]"), "waiting")
         self.assertEqual(classify_pane("Traceback (most recent call last):"), "error")
         self.assertEqual(classify_pane("> build deepseek\nworking"), "working")
+
+    def test_opencode_idle_footer_is_done(self):
+        # Interactive OpenCode stays open after finishing: no shell
+        # prompt returns, input box + ctrl+p footer come back.
+        # 2026-12-24 bio run finished but watch timed out instead.
+        from muse_tg_ui import classify_pane
+        screen = ("Tests: 9 passed, 0 failed\n"
+                  "Build · DeepSeek V4.1 Flash 1214 Free · 1m 20s\n"
+                  "Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+                  "~/dev/opencode-scratch  84.6K (42%) · 95% cache  "
+                  "ctrl+p commands")
+        self.assertEqual(classify_pane(screen), "done")
+
+    def test_opencode_busy_footer_is_working(self):
+        from muse_tg_ui import classify_pane
+        screen = ("Working on it\n"
+                  "esc to interrupt\n"
+                  "~/dev/opencode-scratch  ctrl+p commands")
+        self.assertEqual(classify_pane(screen), "working")
+
+    def test_agent_input_box_returned_is_done(self):
+        from muse_tg_ui import classify_pane
+        self.assertEqual(
+            classify_pane("All done.\nAsk anything"), "done")
+        self.assertEqual(
+            classify_pane("esc to interrupt\nAsk anything"),
+            "working")
 
 
 class WaitingChoiceTest(unittest.TestCase):
@@ -458,6 +595,29 @@ class ForegroundTest(unittest.TestCase):
         screen = ("review mentions PS C:\\scratch> as an example\n"
                    "Grade: B+ fix-first\n❯")
         self.assertEqual(classify_foreground(screen).kind, "agent")
+
+    def test_foreground_detail_display_only(self):
+        # Detail distinguishes busy/waiting/input and bare/partial
+        # for honest headlines; safety kind is unchanged.
+        from muse_tg_ui import classify_foreground
+        cases = [
+            ("working\nesc to interrupt", "agent", "busy"),
+            ("working\nctrl+c to stop", "agent", "busy"),
+            ("ask anything\nesc to interrupt\n❯", "agent", "busy"),
+            ("Fix? [y/n]", "agent", "waiting"),
+            ("ask anything\n❯", "agent", "input"),
+            ("done\n❯", "agent", "input"),
+            ("PS C:\\scratch> ", "shell", "bare"),
+            ("PS C:\\scratch> git sta", "shell", "partial"),
+            ("C:\\scratch> dir", "shell", "partial"),
+            ("chris@pc:~/dev$ ls", "shell", "partial"),
+            ("chris@pc:~/dev$ ", "shell", "bare"),
+            ("some output", "unknown", ""),
+        ]
+        for screen, kind, detail in cases:
+            info = classify_foreground(screen)
+            self.assertEqual((info.kind, info.detail),
+                             (kind, detail), screen)
 
     def test_shell_command_shape_prose_does_not_match(self):
         from muse_tg_ui import looks_like_shell_command

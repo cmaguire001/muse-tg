@@ -193,6 +193,8 @@ class PaneState(Enum):
     IDLE = "🟢 idle"
     WORKING = "🟡 working"
     WAITING = "🟠 waiting-for-you"
+    ATTENTION = "🟠 needs attention"
+    UNKNOWN = "⚪ unknown"
     ERROR = "🔴 error"
     PAUSED = "🔴 paused"
     RELAY_DOWN = "⚫ relay down (last known)"
@@ -210,8 +212,10 @@ def render_status_card(*, pane_label: str, agent_label: str,
     daemon refuses taps whose generation is stale, so an old status
     card cannot undo a later local pause or disclose a capture.
     generation=None renders deliberately stale (relay-down) buttons.
-    detail_lines are daemon-derived labels (agent/watch/foreground
-    state), never raw pane text.
+    detail_lines are the daemon's headline/evidence lines; the only
+    pane-derived text allowed is the single truncated, sanitized
+    last-activity line (owner chat only, memory-only, never
+    persisted), escaped like every other line.
     """
     relay = "relay healthy" if relay_healthy else "relay down"
     text = (f"🦖 {escape_html(pane_label)} · {escape_html(agent_label)}\n"
@@ -658,32 +662,48 @@ class ResultCard:
 
 @dataclass(frozen=True)
 class ForegroundInfo:
-    kind: str   # shell | agent | unknown
+    kind: str   # shell | agent | unknown (safety kind; fail-closed)
     label: str  # PowerShell | cmd | shell | agent UI | unknown
+    # Display-only sub-evidence for honest status headlines. It must
+    # never feed a send decision: kind alone gates typing.
+    # shell: "bare" | "partial" (input already typed at the prompt)
+    # agent: "input" (input box) | "busy" (interrupt hint on screen)
+    #        | "waiting" (waiting prompt at the tail)
+    # unknown: ""
+    detail: str = ""
 
 
 _SHELL_PROMPT_RES = (
     # Prompt alone OR prompt + partially typed input: typed text
     # would append to that partial command and Enter executes it.
-    (re.compile(r"^(?:\([^)]+\)\s*)?PS\s+\S[^>]*>(?:\s+.*)?$"),
+    # Group 1 captures the partial input, if any, so status can
+    # tell a bare prompt (idle) from a half-typed command.
+    (re.compile(r"^(?:\([^)]+\)\s*)?PS\s+\S[^>]*>(?:\s+(.*))?$"),
      "PowerShell"),
-    (re.compile(r"^(?:\([^)]+\)\s*)?[A-Za-z]:\\[^>]*>(?:\s+.*)?$"),
+    (re.compile(r"^(?:\([^)]+\)\s*)?[A-Za-z]:\\[^>]*>(?:\s+(.*))?$"),
      "cmd"),
-    (re.compile(r"^\S+@\S+[:\s][^$#]*[$#](?:\s+.*)?$"), "shell"),
-    (re.compile(r"^\S+@\S+\s+[^>]*>(?:\s+.*)?$"), "shell"),  # fish
+    (re.compile(r"^\S+@\S+[:\s][^$#]*[$#](?:\s+(.*))?$"), "shell"),
+    (re.compile(r"^\S+@\S+\s+[^>]*>(?:\s+(.*))?$"), "shell"),  # fish
     (re.compile(r"^(?:\([^)]+\)\s*)?(?:~|/[\w.\-/]*)\s*[$#%]\s*$"),
      "shell"),
     (re.compile(r"^\S+\s+[$#%]\s*$"), "shell"),  # generic prompt
     (re.compile(r"^[$#]\s*$"), "shell"),
 )
-# Strong agent input-box evidence only. Agent-related OUTPUT
-# (mentions of opencode/codex/thinking, a historical [y/n]) proves
-# nothing about what receives typed text: a running shell program
-# printing those words would otherwise classify as agent.
-_AGENT_MARKER_RE = re.compile(
-    r"(esc to interrupt|ctrl\+c to (interrupt|stop|cancel)|"
-    r"ask anything|type a message|message opencode|"
+# Strong agent evidence only, split by what it proves for display:
+# an interrupt hint means the agent is BUSY (not idle-ready), an
+# input-box hint means it is ready for a message. Agent-related
+# OUTPUT (mentions of opencode/codex/thinking, a historical [y/n])
+# proves nothing about what receives typed text: a running shell
+# program printing those words would otherwise classify as agent.
+_AGENT_BUSY_RE = re.compile(
+    r"(esc to interrupt|ctrl\+c to (interrupt|stop|cancel))",
+    re.IGNORECASE)
+_AGENT_INPUT_RE = re.compile(
+    r"(ask anything|type a message|message opencode|"
     r"press enter to send)", re.IGNORECASE)
+_AGENT_MARKER_RE = re.compile(
+    _AGENT_BUSY_RE.pattern + "|" + _AGENT_INPUT_RE.pattern,
+    re.IGNORECASE)
 _AGENT_CURSOR_RE = re.compile(r"^[❯›]\s*$")  # bare > is ambiguous
 
 
@@ -704,13 +724,24 @@ def classify_foreground(cleaned: str) -> ForegroundInfo:
         return ForegroundInfo("unknown", "unknown")
     last = lines[-1]
     for pattern, label in _SHELL_PROMPT_RES:
-        if pattern.match(last):
-            return ForegroundInfo("shell", label)
-    if _AGENT_CURSOR_RE.match(last) or detect_waiting_choices(cleaned):
-        return ForegroundInfo("agent", "agent UI")
+        match = pattern.match(last)
+        if match:
+            partial = (match.group(1)
+                       if match.lastindex else None)
+            return ForegroundInfo(
+                "shell", label,
+                "partial" if partial and partial.strip() else "bare")
     tail = "\n".join(lines[-8:])
-    if _AGENT_MARKER_RE.search(tail):
-        return ForegroundInfo("agent", "agent UI")
+    # Waiting beats busy beats input box: a busy agent TUI often
+    # shows its input box AND an interrupt hint, and headlining
+    # that "idle — ready" would lie. Kind stays "agent" for all
+    # three; only the display detail differs.
+    if detect_waiting_choices(cleaned):
+        return ForegroundInfo("agent", "agent UI", "waiting")
+    if _AGENT_BUSY_RE.search(tail):
+        return ForegroundInfo("agent", "agent UI", "busy")
+    if _AGENT_CURSOR_RE.match(last) or _AGENT_INPUT_RE.search(tail):
+        return ForegroundInfo("agent", "agent UI", "input")
     return ForegroundInfo("unknown", "unknown")
 
 
@@ -839,15 +870,25 @@ _PROMPT_RE = re.compile(
 _WORKING_RE = re.compile(
     r"(working|running|thinking|loading|building|reviewing|"
     r"deepseek|opencode\.cmd run)", re.IGNORECASE)
+# Interactive agent TUI idle: input box back, no interrupt hint.
+# OpenCode stays open after finishing (no shell prompt returns);
+# its footer is the idle evidence (2026-12-24 bio run timed out
+# instead of Done). Busy marker vetoes both shapes.
+_AGENT_IDLE_RE = re.compile(
+    r"(ctrl\+p commands|ask anything|type a message|"
+    r"message opencode|press enter to send)", re.IGNORECASE)
 
 
 def classify_pane(cleaned: str) -> str:
     """done|waiting|error|working from cleaned screen tail.
 
-    Conservative: waiting/error markers win; done requires a shell
-    prompt as the last non-empty line (agent exited / command ended).
-    Anything else is working, so auto-reply times out honestly rather
-    than claiming completion from ambiguous output.
+    Conservative: waiting markers win; done requires a shell
+    prompt as the last non-empty line (agent exited / command
+    ended) or an idle agent TUI (input box/footer back, no
+    interrupt hint). Anything else is working, so auto-reply
+    times out honestly rather than claiming completion from
+    ambiguous output. Poll-side changed+stable gating means an
+    idle footer alone never fires on the pre-send screen.
     """
     lines = [l for l in cleaned.split("\n") if l.strip()]
     if not lines:
@@ -860,6 +901,10 @@ def classify_pane(cleaned: str) -> str:
         return "done"
     if detect_waiting_choices(cleaned) or _WAITING_RE.search(tail):
         return "waiting"
+    if _AGENT_BUSY_RE.search(tail):
+        return "working"
+    if _AGENT_IDLE_RE.search("\n".join(lines[-8:])):
+        return "done"
     if _ERROR_RE.search(tail):
         return "error"
     return "working"
@@ -876,10 +921,26 @@ class Transport(Protocol):
     def answer_callback(self, callback_id: str, text: str) -> None: ...
 
 
+_MISSING_MESSAGE_MARKERS = (
+    "message to edit not found", "message to pin not found",
+    "message_id_invalid")
+
+
+def is_missing_message_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _MISSING_MESSAGE_MARKERS)
+
+
 class StatusCardManager:
     """One pinned message per chat, edited in place, min-interval
     throttled with coalescing. Relay-down renders last-known + stale,
-    never claims live."""
+    never claims live.
+
+    Pinning is best-effort and never gates an edit: a pin refusal
+    (permissions, 429, ...) leaves the card unpinned for a retry on
+    the next show, but the edit still lands. A pin/edit
+    not-found means the card was deleted: recreate it (unless the
+    caller is clearing, where a missing card is already clear)."""
 
     def __init__(self, transport: Transport, chat_id: int,
                  clock: Callable[[], float]):
@@ -892,29 +953,87 @@ class StatusCardManager:
         self._pending: Optional[Card] = None
         self._last_card: Optional[Card] = None
 
-    def show(self, card: Card, *, force: bool = False) -> str:
-        """Returns created|edited|coalesced|unchanged."""
-        if self.message_id is None:
+    def _try_pin(self) -> Optional[Exception]:
+        """Best-effort pin. Returns None when pinned (or already
+        pinned), else the pin exception; never raises, so a pin
+        failure can never block the edit that follows it."""
+        if self._pinned or self.message_id is None:
+            return None
+        try:
+            self.transport.pin(self.chat_id, self.message_id)
+        except Exception as exc:
+            return exc  # retried on the next show
+        self._pinned = True
+        return None
+
+    def _create(self, card: Card) -> str:
+        try:
             self.message_id = self.transport.send(self.chat_id, card)
-            self._last_card, self._last_edit = card, self.clock()
-            self.transport.pin(self.chat_id, self.message_id)
-            self._pinned = True
-            return "created"
-        if not self._pinned:
-            self.transport.pin(self.chat_id, self.message_id)
-            self._pinned = True
+        except Exception:
+            self._pending = card
+            raise
+        self._last_card, self._last_edit = card, self.clock()
+        self._pending = None
+        self._pinned = False
+        # Pin refusal on a just-sent card (incl. a spurious
+        # not-found) must not fail the create or spawn duplicates:
+        # keep the card, retry the pin on the next show, and only
+        # an existing-card pin/edit not-found triggers recreate.
+        self._try_pin()
+        return "created"
+
+    def _recreate(self, card: Card) -> str:
+        self.message_id = None
+        self._pinned = False
+        self._last_card = None
+        self._pending = None
+        return self._create(card)
+
+    def show(self, card: Card, *, force: bool = False,
+             recreate_if_missing: bool = True) -> str:
+        """Returns created|edited|coalesced|unchanged.
+
+        The newest card always supersedes a coalesced one: a
+        successful flush clears _pending so tick() can never
+        resurrect an older card (e.g. working+activity) over a
+        force-flushed pause/clear card, and a failed flush keeps
+        THIS card as the pending retry, never the older one.
+        recreate_if_missing=False is for terminal clear edits:
+        a deleted card is already clear, so the not-found is
+        surfaced to the caller instead of sending a new card."""
+        if self.message_id is None:
+            return self._create(card)
+        pin_exc = self._try_pin()
+        if pin_exc is not None and is_missing_message_error(pin_exc):
+            # Adopted card was deleted while the daemon was down:
+            # pin-not-found is edit-not-found — recreate, never
+            # retry the dead pin forever.
+            if recreate_if_missing:
+                return self._recreate(card)
+            self._pending = card
+            raise pin_exc
         if card == self._last_card and self._pending is None:
             return "unchanged"
         now = self.clock()
         if not force and now - self._last_edit < STATUS_EDIT_MIN_INTERVAL:
             self._pending = card  # coalesce: only latest survives
             return "coalesced"
-        self._flush(card, now)
+        try:
+            self._flush(card, now)
+        except Exception as exc:
+            if is_missing_message_error(exc) and recreate_if_missing:
+                return self._recreate(card)
+            self._pending = card  # retry the newest, drop the older
+            raise
+        self._pending = None
         return "edited"
 
     def tick(self) -> bool:
         """Flush a coalesced edit once the throttle window passes."""
         if self._pending is None or self.message_id is None:
+            return False
+        if self._pending == self._last_card:
+            self._pending = None  # already on screen; nothing to flush
             return False
         now = self.clock()
         if now - self._last_edit < STATUS_EDIT_MIN_INTERVAL:
@@ -922,8 +1041,17 @@ class StatusCardManager:
         card = self._pending
         try:
             self._flush(card, now)
-        except Exception:
-            self._pending = card  # retry next tick, do not lose the edit
+        except Exception as exc:
+            if is_missing_message_error(exc):
+                # Card deleted under a coalesced edit: recreate
+                # with the newest card instead of retrying the
+                # dead id every throttle window.
+                self._recreate(card)
+                return True
+            self._pending = card  # retry, do not lose the edit
+            # Back off one throttle window: a failing edit (e.g.
+            # Telegram 429) must not retry on every poll loop.
+            self._last_edit = now
             raise
         self._pending = None
         return True

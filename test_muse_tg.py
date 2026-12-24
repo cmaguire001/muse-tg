@@ -10,9 +10,10 @@ from pathlib import Path
 
 import muse_tg
 from muse_tg import (AuditLog, Daemon, FileLock, MockBridge, MuseTGError,
-                     RexBridge, State, StateStore, TelegramClient,
-                     TokenStore, _sha256, _truncate_utf16, _utf16_units,
-                     sanitize_pane)
+                     PendingWaitingAnswer, RexBridge, State, StateStore,
+                     TelegramClient, TokenStore, _sha256,
+                     _truncate_utf16, _utf16_units, activity_line,
+                     format_duration, sanitize_pane)
 
 OWNER, CHAT, STRANGER = 111, 222, 999
 NOW = 1_800_000_000.0
@@ -926,25 +927,865 @@ class RestartWatchTest(unittest.TestCase):
 
 
 class StatusDetailTest(unittest.TestCase):
-    def test_status_shows_thinking_foreground_then_last_result(self):
+    def test_status_shows_working_foreground_then_last_result(self):
         h = Harness()
         h.bridge.screen = "PS C:\\scratch> "
         h.msg("opencode.cmd run review")
         h.approve()
         h.clock[0] += 30
-        h.msg("/status")
-        self.assertIn("Agent: thinking", h.telegram.last_text)
-        self.assertIn("Watch: watching", h.telegram.last_text)
+        h.msg("/status", date=h.clock[0])
+        # No poll observed output yet: honest, not "thinking".
+        self.assertIn("Working \u2014 waiting for first output",
+                      h.telegram.last_text)
         self.assertIn("Foreground: PowerShell", h.telegram.last_text)
+        self.assertNotIn("thinking", h.telegram.last_text)
         h.bridge.screen = "done\nPS C:\\scratch> "
         for _ in range(2):
             h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
             h.daemon._poll_auto_reply()
         self.assertIn("Done", h.telegram.last_text)
         h.clock[0] += 30
-        h.msg("/status")
-        self.assertIn("last result done", h.telegram.last_text)
-        self.assertIn("Watch: none", h.telegram.last_text)
+        h.msg("/status", date=h.clock[0])
+        self.assertIn("Idle at PowerShell", h.telegram.last_text)
+        self.assertIn("Last result: done", h.telegram.last_text)
+
+
+class StatusIndicatorTest(unittest.TestCase):
+    """Headline-first status: working requires observed output."""
+
+    def start_watch(self, h):
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review", date=h.clock[0])
+        h.approve()
+        self.assertIsNotNone(h.daemon._auto_reply)
+
+    def poll(self, h, screen, advance=muse_tg.AUTO_REPLY_POLL_SECONDS):
+        h.bridge.screen = screen
+        h.clock[0] += advance
+        h.daemon._poll_auto_reply()
+
+    def status_reply(self, h):
+        h.msg("/status", date=h.clock[0])
+        replies = [m[1] for m in h.telegram.messages
+                   if "Details:" in m[1]]
+        self.assertTrue(replies)
+        return replies[-1]
+
+    def test_working_then_quiet_at_90s_threshold(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        h.clock[0] += 89  # 89s since the observed change
+        text = self.status_reply(h)
+        self.assertIn("🟡 Working — output changed 1m 29s ago",
+                      text)
+        self.assertIn("elapsed 1m 39s", text)
+        self.assertIn("Last activity (1m 29s ago): "
+                      "compiling module foo", text)
+        # Display label only: safety kind is still unknown.
+        self.assertIn("Foreground: program running, no prompt "
+                      "(prose sends blocked)", text)
+        self.assertEqual(h.daemon._last_foreground.kind, "unknown")
+        h.clock[0] += 1  # exactly 90s: quiet
+        text = self.status_reply(h)
+        self.assertIn("🟠 Quiet — no output change for 1m 30s", text)
+        self.assertIn("Thinking or stuck — /capture to check", text)
+
+    def test_waiting_for_first_output_then_quiet_no_output(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "PS C:\\scratch> ")  # unchanged baseline
+        h.clock[0] += 20
+        self.assertIn("waiting for first output",
+                      self.status_reply(h))
+        self.poll(h, "PS C:\\scratch> ", advance=65)
+        text = self.status_reply(h)
+        self.assertIn("🟠 Quiet — no output yet for 1m 35s", text)
+        self.assertIsNotNone(h.daemon._auto_reply)  # did not fire
+
+    def test_waiting_answer_and_paused_precedence(self):
+        h = Harness()
+        self.start_watch(h)
+        h.daemon._waiting_answer = PendingWaitingAnswer(
+            nonce="n", choices=(), choices_hash="x", screen_hash="y",
+            pane="chris-pc", generation=1, owner_id=OWNER,
+            chat_id=CHAT, expires=h.clock[0] + 300)
+        category, lines = h.daemon._status_lines(h.state())
+        self.assertEqual(category, "waiting")
+        self.assertIn("🔴 Waiting for your answer", lines[0])
+        state = h.state()
+        state.paused = True
+        category, lines = h.daemon._status_lines(state)
+        self.assertEqual(category, "paused")
+        self.assertIn("⏸ Paused", lines[0])
+        self.assertNotIn("Working", lines[0])
+        category, lines = h.daemon._status_lines(State())
+        self.assertEqual(category, "unpaired")
+        self.assertIn("Not paired", lines[0])
+
+    def test_idle_shell_agent_unknown_and_busy_headlines(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        self.assertIn("🟢 Idle at PowerShell — safe to send a "
+                      "command", self.status_reply(h))
+        h.bridge.screen = "ask anything\n❯ "
+        h.clock[0] += 10
+        self.assertIn("🟢 Idle — agent UI ready",
+                      self.status_reply(h))
+        h.bridge.screen = "error: something broke"
+        h.clock[0] += 10
+        text = self.status_reply(h)
+        self.assertIn("⚪ Foreground unknown — prose sends will "
+                      "ask first", text)
+        self.assertIn("Foreground: unknown (prose sends will ask "
+                      "first)", text)
+        h.bridge.screen = "still working here"
+        h.clock[0] += 10
+        self.assertIn("🟡 Busy — pane showed working at",
+                      self.status_reply(h))
+
+    def test_timeout_resume_headline(self):
+        h = Harness()
+        self.start_watch(h)
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS + 1
+        h.daemon._poll_auto_reply()
+        text = self.status_reply(h)
+        self.assertIn("🟠 Still working at last check — watch "
+                      "timed out", text)
+        self.assertIn("Keep waiting", text)
+
+    def test_resumed_watch_change_time_unknown_then_quiet(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        daemon.startup_reconcile()
+        self.assertIsNotNone(daemon._auto_reply)
+        daemon._poll_auto_reply()  # same screen, first observation
+        text = self.status_reply(h)
+        self.assertIn("watch resumed, no new output yet", text)
+        self.assertNotIn("output changed 0s ago", text)
+        self.poll(h, "working\ncompiling module foo", advance=90)
+        self.assertIn("🟠 Quiet — no output change for 1m 30s",
+                      self.status_reply(h))
+
+    def test_headline_before_details_and_card_matches(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        text = self.status_reply(h)
+        self.assertLess(text.index("🟢 Idle"), text.index("Details:"))
+        self.assertLess(text.index("Details:"),
+                        text.index("paired: yes"))
+        self.assertLess(text.index("paused:"),
+                        text.index("generation:"))
+        card_text = h.telegram.cards[-1][1].text
+        self.assertIn("🟢 Idle at PowerShell", card_text)
+
+    def test_duration_formatting(self):
+        self.assertEqual(format_duration(0), "0s")
+        self.assertEqual(format_duration(45), "45s")
+        self.assertEqual(format_duration(130), "2m 10s")
+        self.assertEqual(format_duration(3900), "1h 05m")
+        self.assertEqual(format_duration(-5), "0s")
+
+    def test_activity_truncation_and_sanitization(self):
+        line = activity_line("first\n\x1b[31mred\x07 " + "x" * 200)
+        self.assertLessEqual(len(line), muse_tg.ACTIVITY_MAX_CHARS)
+        self.assertTrue(line.endswith("..."))
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("\x07", line)
+        self.assertEqual(activity_line("a\n\n  last   line  "),
+                         "last line")
+        self.assertEqual(activity_line(""), "")
+
+    def test_activity_never_persisted_in_watch_json(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        raw = (h.home / "watch.json").read_text()
+        self.assertNotIn("ACTIVITYSECRET", raw)
+        self.assertNotIn("activity", raw)
+        record = json.loads(raw)
+        self.assertEqual(
+            set(record),
+            {"version", "pane", "chat_id", "owner_id", "generation",
+             "baseline_hash", "started", "deadline", "last_hash",
+             "stable", "changed", "resume"})
+
+    def test_unknown_foreground_safety_unchanged(self):
+        from muse_tg_ui import classify_foreground
+        info = classify_foreground("working\ncompiling module foo")
+        self.assertEqual(info.kind, "unknown")
+        self.assertEqual(info.label, "unknown")
+
+    def test_pinned_card_age_refresh_at_most_every_30s(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])  # create pinned card
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        h.daemon._status_refreshed_at = h.clock[0]
+        edits = len(h.telegram.edits)
+        h.clock[0] += 29
+        h.daemon._maybe_refresh_status()
+        self.assertEqual(len(h.telegram.edits), edits)
+        h.clock[0] += 1  # 30s: age tick lands
+        h.daemon._maybe_refresh_status()
+        self.assertEqual(len(h.telegram.edits), edits + 1)
+        self.assertIn("output changed 30s ago",
+                      h.telegram.edits[-1][2].text)
+        h.daemon._maybe_refresh_status()  # immediate repeat: no edit
+        self.assertEqual(len(h.telegram.edits), edits + 1)
+
+
+class StatusBlockerFixTest(unittest.TestCase):
+    """Senior-review NO-GO regressions: honest idle, audited and
+    expiring activity disclosure, resumed-watch age honesty."""
+
+    def start_watch(self, h):
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review", date=h.clock[0])
+        h.approve()
+        self.assertIsNotNone(h.daemon._auto_reply)
+
+    def poll(self, h, screen, advance=muse_tg.AUTO_REPLY_POLL_SECONDS):
+        h.bridge.screen = screen
+        h.clock[0] += advance
+        h.daemon._poll_auto_reply()
+
+    def status_reply(self, h):
+        h.msg("/status", date=h.clock[0])
+        replies = [m[1] for m in h.telegram.messages
+                   if "Details:" in m[1]]
+        self.assertTrue(replies)
+        return replies[-1]
+
+    def pinned_text(self, h):
+        if h.telegram.edits:
+            return h.telegram.edits[-1][2].text
+        return h.telegram.cards[-1][1].text
+
+    # Blocker 1: idle headline must not lie.
+    def test_agent_busy_and_waiting_headlines_not_idle(self):
+        h = Harness()
+        h.bridge.screen = "thinking hard\nesc to interrupt"
+        text = self.status_reply(h)
+        self.assertIn("🟡 Agent busy", text)
+        self.assertNotIn("Idle", text)
+        self.assertNotIn("🟢 idle", self.pinned_text(h))
+        h.bridge.screen = "Overwrite file? [y/n]"
+        h.clock[0] += 10
+        text = self.status_reply(h)
+        self.assertIn("🔴 Waiting prompt on screen", text)
+        self.assertNotIn("Idle", text)
+        h.bridge.screen = "ask anything\n❯ "
+        h.clock[0] += 10
+        self.assertIn("🟢 Idle — agent UI ready",
+                      self.status_reply(h))
+
+    def test_partial_shell_input_not_idle_bare_prompt_is(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> git sta"
+        text = self.status_reply(h)
+        self.assertIn("🟠 PowerShell prompt has partial input", text)
+        self.assertNotIn("safe to send", text)
+        self.assertIn("partial input typed", text)
+        self.assertNotIn("🟢 idle", self.pinned_text(h))
+        h.bridge.screen = "PS C:\\scratch> "
+        h.clock[0] += 10
+        self.assertIn("🟢 Idle at PowerShell — safe to send",
+                      self.status_reply(h))
+
+    def test_unknown_foreground_header_not_green_idle(self):
+        h = Harness()
+        h.bridge.screen = "error: something broke"
+        text = self.status_reply(h)
+        self.assertIn("⚪ Foreground unknown", text)
+        self.assertIn("⚪ unknown", self.pinned_text(h))
+        self.assertNotIn("🟢 idle", self.pinned_text(h))
+
+    def test_stale_foreground_check_caveated(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        self.status_reply(h)
+        h.clock[0] += muse_tg.STATUS_FOREGROUND_STALE_SECONDS + 1
+        category, lines = h.daemon._status_lines(h.state())
+        self.assertEqual(category, "idle-shell")
+        self.assertIn("may be stale", lines[0])
+
+    # Blocker 2: activity disclosure audited, expiring, cleared.
+    def test_status_refresh_activity_audited_hash_only(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])  # create pinned card
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        h.clock[0] += muse_tg.STATUS_REFRESH_SECONDS
+        h.daemon._maybe_refresh_status()
+        self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+        audit_raw = (h.home / "audit.jsonl").read_text()
+        self.assertIn('"status_activity"', audit_raw)
+        self.assertNotIn("ACTIVITYSECRET", audit_raw)
+
+    def test_activity_suppressed_when_audit_fails(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        real_record = h.audit.record
+
+        def boom(event, *args, **kwargs):
+            if event == "status_activity":
+                raise MuseTGError("audit not writable")
+            return real_record(event, *args, **kwargs)
+        h.daemon.audit.record = boom
+        text = self.status_reply(h)
+        self.assertIn("Working", text)  # headline still answers
+        self.assertNotIn("ACTIVITYSECRET", text)
+        self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h))
+
+    def test_activity_expires_after_finish_and_card_edited(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.assertIsNone(h.daemon._auto_reply)  # finished
+        self.assertIn("Last activity", self.pinned_text(h))
+        h.clock[0] += muse_tg.STATUS_ACTIVITY_TTL_SECONDS + 1
+        h.daemon._maybe_refresh_status()
+        self.assertEqual(h.daemon._last_activity, "")
+        self.assertNotIn("Last activity", self.pinned_text(h))
+
+    def test_unpair_and_kill_clear_pinned_activity(self):
+        for command in ("/unpair yes", "/kill"):
+            h = Harness()
+            h.bridge.screen = "PS C:\\scratch> "
+            h.msg("/status", date=h.clock[0])
+            self.start_watch(h)
+            self.poll(h, "working\nACTIVITYSECRET compiling")
+            h.clock[0] += muse_tg.STATUS_REFRESH_SECONDS
+            h.daemon._maybe_refresh_status()
+            self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+            h.msg(command, date=h.clock[0])
+            self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h),
+                             command)
+            self.assertEqual(h.daemon._last_activity, "")
+
+    def test_local_pause_and_unpair_reconcile_clears_card(self):
+        for local in ("pause", "unpair"):
+            h = Harness()
+            h.bridge.screen = "PS C:\\scratch> "
+            h.msg("/status", date=h.clock[0])
+            self.start_watch(h)
+            self.poll(h, "working\nACTIVITYSECRET compiling")
+            h.clock[0] += muse_tg.STATUS_REFRESH_SECONDS
+            h.daemon._maybe_refresh_status()
+            self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+            state = h.state()  # local CLI in another terminal
+            if local == "pause":
+                state.paused = True
+            else:
+                state.owner_id = state.chat_id = None
+                state.status_message_id = None
+                state.paused = True
+            state.bump()
+            h.store.save(state)
+            h.daemon._maybe_refresh_status()
+            self.assertIsNone(h.daemon._auto_reply, local)
+            self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h),
+                             local)
+
+    # Blocker 3: resumed-watch ages must not lie.
+    def test_resumed_watch_changed_while_down_age_unknown(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        daemon.startup_reconcile()
+        self.poll(h, "working\nlinking module bar")
+        text = self.status_reply(h)
+        self.assertIn("output changed while relay was down", text)
+        self.assertIn("Last activity (age unknown): "
+                      "linking module bar", text)
+        self.assertNotIn("0s ago", text)
+
+    def test_resumed_watch_same_screen_activity_age_unknown(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        h.daemon = daemon
+        daemon.startup_reconcile()
+        daemon._poll_auto_reply()  # same screen, first observation
+        text = self.status_reply(h)
+        self.assertIn("watch resumed, no new output yet", text)
+        self.assertIn("Last activity (age unknown)", text)
+        self.assertNotIn("0s ago", text)
+
+    def test_keep_waiting_clears_daemon_activity_age_unknown(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS
+        h.daemon._poll_auto_reply()  # timeout card
+        self.assertIn("Still working", h.telegram.last_text)
+        self.assertEqual(h.daemon._last_activity,
+                         "ACTIVITYSECRET compiling")
+        h.tap(h.pending_buttons()[0][1])  # Keep waiting
+        self.assertEqual(h.daemon._last_activity, "")
+        self.poll(h, "working\nlinking module bar")
+        text = self.status_reply(h)
+        self.assertIn("output changed while watch was timed out",
+                      text)
+        self.assertIn("Last activity (age unknown)", text)
+        self.assertNotIn("ACTIVITYSECRET", text)
+
+    def test_failed_status_edit_retries_category_change(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])  # pinned, idle-shell
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        real_edit = h.telegram.edit_card
+
+        def boom(chat_id, message_id, card):
+            raise RuntimeError("telegram 429")
+        h.telegram.edit_card = boom
+        h.daemon._status_category = "idle-shell"
+        h.daemon._refresh_status_if_state_changed(h.state())
+        # Failed edit must not stamp the new category.
+        self.assertEqual(h.daemon._status_category, "idle-shell")
+        h.telegram.edit_card = real_edit
+        # Backoff: an immediate category refresh must not hammer a
+        # 429; the retry lands once the backoff window passes.
+        h.daemon._refresh_status_if_state_changed(h.state())
+        self.assertEqual(h.daemon._status_category, "idle-shell")
+        h.clock[0] += muse_tg.STATUS_RETRY_INITIAL_SECONDS
+        h.daemon._maybe_refresh_status()
+        self.assertEqual(h.daemon._status_category, "working")
+        self.assertIn("Working", self.pinned_text(h))
+
+
+class StatusResidualFixTest(unittest.TestCase):
+    """Re-review residuals: coalesced resurrection (UI tests),
+    set-pane evidence, single-shot activity clearing, and
+    keep-waiting change claims."""
+
+    def start_watch(self, h):
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("opencode.cmd run review", date=h.clock[0])
+        h.approve()
+        self.assertIsNotNone(h.daemon._auto_reply)
+
+    def poll(self, h, screen, advance=muse_tg.AUTO_REPLY_POLL_SECONDS):
+        h.bridge.screen = screen
+        h.clock[0] += advance
+        h.daemon._poll_auto_reply()
+
+    def pinned_text(self, h):
+        if h.telegram.edits:
+            return h.telegram.edits[-1][2].text
+        return h.telegram.cards[-1][1].text
+
+    def pin_activity(self, h):
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])  # create pinned card
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        h.clock[0] += muse_tg.STATUS_REFRESH_SECONDS
+        h.daemon._maybe_refresh_status()
+        self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+
+    # Residual 2: set-pane must not headline new pane from old evidence.
+    def test_local_set_pane_clears_foreground_evidence(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        self.assertIn("Idle at PowerShell", self.pinned_text(h))
+        h.daemon._last_result = ("done", h.clock[0])
+        state = h.state()  # local set-pane in another terminal
+        state.pane = "other-pane"
+        state.bump()
+        h.store.save(state)
+        h.daemon._maybe_refresh_status()
+        self.assertNotIn("Idle at PowerShell", self.pinned_text(h))
+        self.assertIn("not checked yet", self.pinned_text(h))
+        category, lines = h.daemon._status_lines(h.state())
+        self.assertEqual(category, "unchecked")
+        self.assertIsNone(h.daemon._last_result)
+        self.assertIsNone(h.daemon._last_foreground)
+
+    def test_status_ignores_evidence_for_other_pane(self):
+        # Set-pane landing before the next poll/reconcile: status
+        # rendering itself must not reuse old-pane evidence/watch.
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        state = h.state()
+        state.pane = "other-pane"
+        state.bump()
+        category, lines = h.daemon._status_lines(state)
+        self.assertEqual(category, "unchecked")
+        self.assertNotIn("Idle", lines[0])
+
+    # Residual 3a: local unpair while daemon down -> startup clear.
+    def test_local_unpair_while_down_cleared_at_startup(self):
+        h = Harness()
+        self.pin_activity(h)
+        message_id = h.state().status_message_id
+        self.assertIsNotNone(message_id)
+        # Local CLI unpair; daemon never sees it (down).
+        self.assertEqual(
+            muse_tg.main(["--home", str(h.home), "unpair"]), 0)
+        state = h.state()
+        self.assertFalse(state.paired)
+        self.assertEqual(state.pending_status_clears,
+                         [(CHAT, message_id)])
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        daemon.startup_reconcile()
+        self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h))
+        self.assertIn("Unpaired", self.pinned_text(h))
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    def test_owner_chat_change_reconcile_clears_old_card(self):
+        h = Harness()
+        self.pin_activity(h)
+        state = h.state()  # unpair+re-pair inside one poll cycle
+        state.owner_id, state.chat_id = 333, 444
+        state.bump()
+        h.store.save(state)
+        h.daemon._maybe_refresh_status()
+        old_edits = [e for e in h.telegram.edits if e[0] == CHAT]
+        self.assertTrue(old_edits)
+        self.assertNotIn("ACTIVITYSECRET", old_edits[-1][2].text)
+        self.assertIn("pairing changed", old_edits[-1][2].text)
+        new_cards = [c for c in h.telegram.cards if c[0] == 444]
+        self.assertTrue(new_cards)
+        self.assertNotIn("ACTIVITYSECRET", new_cards[-1][1].text)
+        self.assertNotIn("Idle at PowerShell",
+                         new_cards[-1][1].text)
+        self.assertIsNone(h.daemon._last_foreground)
+
+    def test_repair_new_owner_clears_old_card_and_evidence(self):
+        h = Harness()
+        self.pin_activity(h)
+        state = h.state()  # local unpair + fresh pairing code
+        state.owner_id = state.chat_id = None
+        state.paused = True
+        state.pairing_hash = _sha256("new-code")
+        state.pairing_expires = h.clock[0] + 600
+        state.bump()
+        h.store.save(state)
+        h.msg("/start new-code", user=333, chat=444,
+              date=h.clock[0])
+        old_edits = [e for e in h.telegram.edits if e[0] == CHAT]
+        self.assertTrue(old_edits)
+        self.assertNotIn("ACTIVITYSECRET", old_edits[-1][2].text)
+        new_cards = [c for c in h.telegram.cards if c[0] == 444]
+        self.assertTrue(new_cards)
+        self.assertNotIn("ACTIVITYSECRET", new_cards[-1][1].text)
+        self.assertNotIn("Idle at PowerShell",
+                         new_cards[-1][1].text)
+
+    # Residual 3b: failed clear/expiry edits retry with backoff.
+    def test_failed_unpair_clear_retries_after_429(self):
+        h = Harness()
+        self.pin_activity(h)
+        real_edit = h.telegram.edit_card
+        h.telegram.edit_card = lambda *a: (_ for _ in ()).throw(
+            RuntimeError("telegram 429"))
+        h.msg("/unpair yes", date=h.clock[0])
+        self.assertFalse(h.state().paired)
+        self.assertEqual(len(h.state().pending_status_clears), 1)
+        self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+        h.telegram.edit_card = real_edit
+        h.daemon._maybe_refresh_status()  # still backing off
+        self.assertIn("ACTIVITYSECRET", self.pinned_text(h))
+        h.clock[0] += muse_tg.STATUS_RETRY_INITIAL_SECONDS
+        h.daemon._maybe_refresh_status()
+        self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h))
+        self.assertIn("Unpaired", self.pinned_text(h))
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    def test_failed_clear_survives_restart(self):
+        h = Harness()
+        self.pin_activity(h)
+        h.telegram.edit_card = lambda *a: (_ for _ in ()).throw(
+            RuntimeError("telegram 429"))
+        h.msg("/unpair yes", date=h.clock[0])
+        self.assertEqual(len(h.state().pending_status_clears), 1)
+        # Restart before the backoff retry: persisted ids seed it.
+        real_edits = []
+        h.telegram.edit_card = lambda chat, mid, card: \
+            real_edits.append((chat, mid, card))
+        daemon = Daemon(h.store, h.audit, h.telegram, h.bridge,
+                        clock=lambda: h.clock[0])
+        daemon.startup_reconcile()
+        self.assertTrue(real_edits)
+        self.assertNotIn("ACTIVITYSECRET", real_edits[-1][2].text)
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    def test_failed_expiry_edit_retries_after_429(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.assertIsNone(h.daemon._auto_reply)
+        self.assertIn("Last activity", self.pinned_text(h))
+        real_edit = h.telegram.edit_card
+        h.telegram.edit_card = lambda *a: (_ for _ in ()).throw(
+            RuntimeError("telegram 429"))
+        h.clock[0] += muse_tg.STATUS_ACTIVITY_TTL_SECONDS + 1
+        h.daemon._maybe_refresh_status()
+        # Expiry edit failed: activity line still pinned.
+        self.assertIn("Last activity", self.pinned_text(h))
+        h.telegram.edit_card = real_edit
+        h.clock[0] += muse_tg.STATUS_RETRY_INITIAL_SECONDS
+        h.daemon._maybe_refresh_status()
+        self.assertNotIn("Last activity", self.pinned_text(h))
+
+    # Residual 4: keep-waiting on an unchanged screen claims no change.
+    def test_keep_waiting_same_screen_no_change_claim(self):
+        h = Harness()
+        self.start_watch(h)
+        self.poll(h, "working\ncompiling module foo")
+        h.clock[0] += muse_tg.AUTO_REPLY_TIMEOUT_SECONDS
+        h.daemon._poll_auto_reply()  # timeout, same screen
+        self.assertIn("Still working", h.telegram.last_text)
+        h.tap(h.pending_buttons()[0][1])  # Keep waiting
+        self.poll(h, "working\ncompiling module foo")
+        self.assertFalse(h.daemon._auto_reply.changed_while_down)
+        category, lines = h.daemon._status_lines(h.state())
+        self.assertNotIn("changed while watch was timed out",
+                         "\n".join(lines))
+        self.assertIn("no new output yet", lines[0])
+
+    # Nits: pending-approval headline agrees with WAITING header.
+    def test_pending_approval_headline_not_idle(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("echo hello", date=h.clock[0])
+        self.assertIsNotNone(h.daemon.pending)
+        category, lines = h.daemon._status_lines(h.state())
+        self.assertEqual(category, "approval-pending")
+        self.assertIn("Approval pending", lines[0])
+        self.assertNotIn("Idle", lines[0])
+        _cat, card = h.daemon._status_card(h.state())
+        self.assertIn("waiting-for-you", card.text)
+        self.assertNotIn("🟢 idle", card.text)
+
+    def test_owner_change_failed_clear_retries_new_card_intact(self):
+        h = Harness()
+        self.pin_activity(h)
+        real_edit = h.telegram.edit_card
+        failing = [True]
+
+        def flaky(chat_id, message_id, card):
+            if failing[0] and chat_id == CHAT:
+                raise RuntimeError("telegram 429")
+            return real_edit(chat_id, message_id, card)
+        h.telegram.edit_card = flaky
+        state = h.state()
+        state.owner_id, state.chat_id = 333, 444
+        state.bump()
+        h.store.save(state)
+        h.daemon._maybe_refresh_status()
+        # Old clear failed and is pending; new owner's card exists.
+        self.assertEqual(len(h.state().pending_status_clears), 1)
+        new_cards = [c for c in h.telegram.cards if c[0] == 444]
+        self.assertTrue(new_cards)
+        failing[0] = False
+        h.clock[0] += muse_tg.STATUS_RETRY_INITIAL_SECONDS
+        h.daemon._maybe_refresh_status()
+        old_edits = [e for e in h.telegram.edits if e[0] == CHAT]
+        self.assertNotIn("ACTIVITYSECRET", old_edits[-1][2].text)
+        self.assertEqual(h.state().pending_status_clears, [])
+        # New owner's manager/card survived the old clear retry.
+        self.assertIsNotNone(h.daemon._status_mgr)
+        self.assertEqual(h.daemon._status_mgr.chat_id, 444)
+
+    def test_same_owner_repair_overwrites_card_no_pending_clear(self):
+        h = Harness()
+        self.pin_activity(h)
+        message_id = h.state().status_message_id
+        state = h.state()
+        state.owner_id = state.chat_id = None
+        state.paused = True
+        pair = (CHAT, message_id)
+        state.pending_status_clears.append(pair)
+        state.pairing_hash = _sha256("again-code")
+        state.pairing_expires = h.clock[0] + 600
+        state.bump()
+        h.store.save(state)
+        h.msg("/start again-code", date=h.clock[0])
+        self.assertTrue(h.state().paired)
+        self.assertEqual(h.state().pending_status_clears, [])
+        self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h))
+
+    # Round 3 blocker 1: pin failure must not block status edits.
+    def test_expiry_edit_lands_despite_pin_refusal(self):
+        h = Harness()
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        self.start_watch(h)
+        self.poll(h, "working\nACTIVITYSECRET compiling")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.poll(h, "ACTIVITYSECRET done\nPS C:\\scratch> ")
+        self.assertIsNone(h.daemon._auto_reply)
+        self.assertIn("Last activity", self.pinned_text(h))
+        # Card adopted unpinned and Telegram refuses every pin:
+        # the expiry edit must still land.
+        h.daemon._status_mgr._pinned = False
+        h.telegram.pin_message = lambda *a: (_ for _ in ()).throw(
+            RuntimeError("not enough rights to pin"))
+        h.clock[0] += muse_tg.STATUS_ACTIVITY_TTL_SECONDS + 1
+        h.daemon._maybe_refresh_status()
+        self.assertNotIn("Last activity", self.pinned_text(h))
+        self.assertNotIn("ACTIVITYSECRET", self.pinned_text(h))
+
+    def test_adopted_dead_card_pin_not_found_recreates(self):
+        h = Harness()
+        state = h.state()  # card deleted while daemon was down
+        state.status_chat_id, state.status_message_id = CHAT, 4242
+        h.store.save(state)
+        real_pin = h.telegram.pin_message
+
+        def pin(chat_id, message_id):
+            if message_id == 4242:
+                raise RuntimeError(
+                    "Bad Request: message to pin not found")
+            return real_pin(chat_id, message_id)
+        h.telegram.pin_message = pin
+        h.bridge.screen = "PS C:\\scratch> "
+        h.msg("/status", date=h.clock[0])
+        new_id = h.state().status_message_id
+        self.assertIsNotNone(new_id)
+        self.assertNotEqual(new_id, 4242)
+        self.assertEqual(h.daemon._status_mgr.message_id, new_id)
+        self.assertIn((CHAT, new_id), h.telegram.pins)
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    # Round 3 blocker 2: Telegram unpair prefers the manager id.
+    def test_telegram_unpair_clears_manager_card_state_id_none(self):
+        h = Harness()
+        self.pin_activity(h)
+        manager_id = h.daemon._status_mgr.message_id
+        self.assertIsNotNone(manager_id)
+        state = h.state()  # divergence: manager holds it, state None
+        state.status_message_id = None
+        state.status_chat_id = None
+        h.store.save(state)
+        h.msg("/unpair yes", date=h.clock[0])
+        self.assertFalse(h.state().paired)
+        clears = [e for e in h.telegram.edits
+                  if e[0] == CHAT and e[1] == manager_id]
+        self.assertTrue(clears)
+        self.assertIn("Unpaired", clears[-1][2].text)
+        self.assertNotIn("ACTIVITYSECRET", clears[-1][2].text)
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    # Final residual: Telegram unpair must clear a persisted card
+    # in its own (divergent) chat, not the current chat.
+    def test_telegram_unpair_clears_divergent_status_chat(self):
+        h = Harness()
+        self.assertIsNone(h.daemon._status_mgr)
+        state = h.state()  # card lives in a previous chat
+        state.status_chat_id, state.status_message_id = 333, 4242
+        h.store.save(state)
+        h.msg("/unpair yes", date=h.clock[0])
+        self.assertFalse(h.state().paired)
+        clears = [e for e in h.telegram.edits if e[1] == 4242]
+        self.assertEqual([e[0] for e in clears], [333])
+        self.assertIn("Unpaired", clears[-1][2].text)
+        self.assertEqual(h.state().pending_status_clears, [])
+
+    def test_telegram_unpair_failed_divergent_clear_pends_own_chat(self):
+        h = Harness()
+        self.assertIsNone(h.daemon._status_mgr)
+        state = h.state()
+        state.status_chat_id, state.status_message_id = 333, 4242
+        h.store.save(state)
+        real_edit = h.telegram.edit_card
+
+        def flaky_edit(chat_id, message_id, card):
+            if (chat_id, message_id) == (333, 4242):
+                raise RuntimeError("telegram 429")
+            return real_edit(chat_id, message_id, card)
+        h.telegram.edit_card = flaky_edit
+        h.msg("/unpair yes", date=h.clock[0])
+        self.assertFalse(h.state().paired)
+        self.assertEqual(h.state().pending_status_clears,
+                         [(333, 4242)])
+
+    # Cheap (a): CLI save must not clobber daemon bookkeeping.
+    def test_cli_set_pane_preserves_daemon_pending_clear(self):
+        h = Harness()
+        real_record = muse_tg.AuditLog.record
+
+        def record_then_bookkeep(self_audit, *args, **kwargs):
+            # Daemon records a pending clear (no generation bump)
+            # between the CLI load and its save.
+            fresh = h.store.load()
+            fresh.pending_status_clears.append((CHAT, 777))
+            fresh.status_chat_id, fresh.status_message_id = CHAT, 888
+            h.store.save(fresh)
+            return real_record(self_audit, *args, **kwargs)
+        muse_tg.AuditLog.record = record_then_bookkeep
+        try:
+            rc = muse_tg.main(
+                ["--home", str(h.home), "set-pane", "other-pane"])
+        finally:
+            muse_tg.AuditLog.record = real_record
+        self.assertEqual(rc, 0)
+        state = h.state()
+        self.assertEqual(state.pane, "other-pane")
+        self.assertEqual(state.pending_status_clears, [(CHAT, 777)])
+        self.assertEqual(state.status_message_id, 888)
+
+    def test_cli_unpair_save_merges_fresh_card_as_pending_clear(self):
+        h = Harness()
+        cli_state = h.state()  # CLI copy, loaded before bookkeeping
+        fresh = h.store.load()  # daemon bookkeeping, same generation
+        fresh.status_chat_id, fresh.status_message_id = CHAT, 888
+        fresh.pending_status_clears.append((CHAT, 777))
+        h.store.save(fresh)
+        cli_state.owner_id = cli_state.chat_id = None
+        cli_state.status_message_id = None
+        cli_state.status_chat_id = None
+        cli_state.paused = True
+        cli_state.bump()
+        muse_tg._save_preserving_bookkeeping(
+            h.store, cli_state, preserve_status_ids=False)
+        state = h.state()
+        self.assertIsNone(state.status_message_id)
+        self.assertEqual(sorted(state.pending_status_clears),
+                         [(CHAT, 777), (CHAT, 888)])
+
+    def test_pending_clears_state_roundtrip_and_legacy(self):
+        state = State(owner_id=OWNER, chat_id=CHAT, pane="p",
+                      status_chat_id=CHAT, status_message_id=42,
+                      pending_status_clears=[(CHAT, 41), (999, 7)])
+        loaded = State.from_dict(state.to_dict())
+        self.assertEqual(loaded.status_chat_id, CHAT)
+        self.assertEqual(loaded.pending_status_clears,
+                         [(CHAT, 41), (999, 7)])
+        legacy = state.to_dict()
+        for key in ("status_chat_id", "pending_status_clears"):
+            legacy.pop(key)
+        loaded = State.from_dict(legacy)
+        self.assertIsNone(loaded.status_chat_id)
+        self.assertEqual(loaded.pending_status_clears, [])
 
 
 class CaptureTruncationTest(unittest.TestCase):

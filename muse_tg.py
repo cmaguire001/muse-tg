@@ -85,6 +85,13 @@ STARTUP_NOTICE_MIN_INTERVAL = 300.0  # crash-loop must not spam notices
 FOREGROUND_CAPTURE_MIN_INTERVAL = 5.0  # status refresh capture throttle
 TRANSCRIPT_MAX_LINES = 400         # stitched watch transcript cap
 TRANSCRIPT_MAX_CHARS = 30000
+STATUS_QUIET_SECONDS = 90.0        # no screen change this long = quiet
+STATUS_REFRESH_SECONDS = 30.0      # pinned-card age refresh while watching
+STATUS_ACTIVITY_TTL_SECONDS = 300.0  # finished-watch activity expiry
+STATUS_FOREGROUND_STALE_SECONDS = 120.0  # older check = stale caveat
+ACTIVITY_MAX_CHARS = 120           # last-activity line truncation
+STATUS_RETRY_INITIAL_SECONDS = 10.0  # failed status edit/clear retry
+STATUS_RETRY_MAX_SECONDS = 60.0      # retry backoff cap
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -135,6 +142,34 @@ def sanitize_pane(text: str) -> str:
     return cleaned
 
 
+def format_duration(seconds: float) -> str:
+    """Human duration for status ages: 45s, 2m 10s, 1h 05m."""
+    total = int(max(0.0, seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m {total % 60:02d}s"
+    return f"{total // 3600}h {(total % 3600) // 60:02d}m"
+
+
+def activity_line(cleaned: str) -> str:
+    """Last non-empty pane line, sanitized + truncated, for status.
+
+    Memory-only display text: callers must never persist or log it
+    (watch.json / audit carry no pane text). Control/format chars are
+    stripped again here so the helper is safe on unsanitized input.
+    """
+    lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
+    if not lines:
+        return ""
+    line = _CONTROL_RE.sub("", _ANSI_RE.sub("", lines[-1]))
+    line = "".join(c for c in line if unicodedata.category(c) != "Cf")
+    line = " ".join(line.split())
+    if len(line) > ACTIVITY_MAX_CHARS:
+        line = line[:ACTIVITY_MAX_CHARS - 3].rstrip() + "..."
+    return line
+
+
 class MuseTGError(Exception):
     """User-facing failure; message must never contain token or text."""
 
@@ -156,6 +191,12 @@ class State:
     pairing_expires: float = 0.0
     pairing_attempts: int = 0
     status_message_id: Optional[int] = None  # pinned status card; no pane text
+    status_chat_id: Optional[int] = None  # chat that card lives in
+    # (chat_id, message_id) of pinned cards whose activity-clearing
+    # edit has not landed yet (unpair/owner change). Ids only, no
+    # pane text; preserved across restart/re-pair until the clear
+    # edit succeeds, so a failed edit cannot strand pane text.
+    pending_status_clears: list = field(default_factory=list)
     last_startup_notice_at: float = 0.0  # restart-notice throttle
     _base_generation: Optional[int] = field(default=None, repr=False)
 
@@ -180,6 +221,10 @@ class State:
             "pairing_expires": self.pairing_expires,
             "pairing_attempts": self.pairing_attempts,
             "status_message_id": self.status_message_id,
+            "status_chat_id": self.status_chat_id,
+            "pending_status_clears": [
+                [chat_id, message_id]
+                for chat_id, message_id in self.pending_status_clears],
             "last_startup_notice_at": self.last_startup_notice_at,
         }
 
@@ -221,6 +266,22 @@ class State:
         for key in ("generation", "offset", "pairing_attempts"):
             if req_int(key) < 0:
                 raise MuseTGError(f"state field {key} is corrupt")
+        # Absent in pre-status-clear state files: default empty.
+        raw_clears = raw.get("pending_status_clears", [])
+        if not isinstance(raw_clears, list) or len(raw_clears) > 500:
+            raise MuseTGError(
+                "state field pending_status_clears is corrupt")
+        pending_clears = []
+        for entry in raw_clears:
+            if not isinstance(entry, (list, tuple)) \
+                    or len(entry) != 2 \
+                    or any(not isinstance(v, int)
+                           or isinstance(v, bool) for v in entry):
+                raise MuseTGError(
+                    "state field pending_status_clears is corrupt")
+            pair = (entry[0], entry[1])
+            if pair not in pending_clears:
+                pending_clears.append(pair)
         state = cls(
             owner_id=opt_int("owner_id"), chat_id=opt_int("chat_id"),
             pane=opt_str("pane"), paused=paused,
@@ -231,6 +292,8 @@ class State:
             pairing_attempts=req_int("pairing_attempts"),
             # Absent in pre-UI state files: default None, never required.
             status_message_id=opt_int("status_message_id"),
+            status_chat_id=opt_int("status_chat_id"),
+            pending_status_clears=pending_clears,
             last_startup_notice_at=float(notice_at),
         )
         state._base_generation = state.generation
@@ -777,6 +840,28 @@ class AutoReplyWatch:
     # Baseline capture failed at send time: first poll re-baselines
     # instead of firing on a pre-existing done/waiting screen.
     needs_rebaseline: bool = False
+    # Status-indicator evidence, MEMORY-ONLY like the transcript:
+    # last observed screen change + last activity line. Never written
+    # to watch.json (no pane text at rest); a resumed watch honestly
+    # reports the change time as unknown until it observes one.
+    # change_time_known=False means last_change_at is only the first
+    # post-resume observation (an upper bound), so "no change for X"
+    # stays true but "changed X ago" must not be claimed.
+    last_change_at: Optional[float] = None
+    change_time_known: bool = True
+    last_activity: str = ""
+    last_activity_at: float = 0.0
+    # False when the activity line was first observed after a
+    # restart / Keep waiting: its real age is unknown and status
+    # must say so instead of claiming "0s ago".
+    activity_age_known: bool = True
+    # Set on a watch restored from disk or resumed via Keep
+    # waiting, cleared by its first poll observation. That first
+    # screen may differ because output changed while the relay
+    # was down / the watch was timed out -- not just now.
+    first_observation_pending: bool = False
+    changed_while_down: bool = False
+    resume_reason: str = ""  # restart | keep_waiting
 
 
 @dataclass
@@ -893,6 +978,39 @@ class Daemon:
         self._last_foreground_at: float = 0.0
         self._last_pane_class: str = ""
         self._last_result: Optional[tuple[str, float]] = None
+        self._evidence_pane: str = ""  # pane evidence was observed on
+        # Last activity line copied from a finished watch, shown with
+        # its age so it never reads as current. Memory-only, cleared
+        # on cancel/pause/new watch. Plus pinned-card refresh state:
+        # headline category last rendered + last refresh time, so
+        # ages tick at most every STATUS_REFRESH_SECONDS while a
+        # watch runs and state changes refresh immediately.
+        self._last_activity: str = ""
+        self._last_activity_at: float = 0.0
+        self._last_activity_age_known: bool = True
+        self._last_activity_expires_at: float = 0.0
+        self._status_category: str = ""
+        self._status_refreshed_at: float = 0.0
+        # Failed status edits are retried with backoff, never
+        # single-shot: a 429 on the activity-expiry or unpair-clear
+        # edit must not strand pane text in the pinned card.
+        # Clear retries are also persisted (ids only, in state) so
+        # they survive restart and re-pair; refresh retries render
+        # fresh state each attempt and startup refresh covers a
+        # restart. (chat_id, message_id) -> retry record.
+        self._status_clear_retries: dict[tuple, dict] = {}
+        self._status_refresh_retry_at: float = 0.0
+        self._status_refresh_backoff: float = \
+            STATUS_RETRY_INITIAL_SECONDS
+        # Last state this daemon observed, so local CLI changes
+        # (pause/unpair/set-pane in another terminal) are noticed
+        # on the next poll cycle and the pinned card/activity are
+        # cleared or refreshed instead of going stale indefinitely.
+        self._last_seen_state: Optional[tuple] = None
+        try:
+            self._last_seen_state = self._state_snapshot(store.load())
+        except Exception:
+            pass  # corrupt state fails closed elsewhere
 
     # -- helpers ---------------------------------------------------------
 
@@ -940,6 +1058,7 @@ class Daemon:
         throttled; send-path checks pass force=True."""
         now = self.clock()
         if (not force and self._last_foreground is not None
+                and self._evidence_pane == pane
                 and now - self._last_foreground_at
                 < FOREGROUND_CAPTURE_MIN_INTERVAL):
             return None, "", self._last_foreground
@@ -948,101 +1067,561 @@ class Daemon:
         except Exception:
             info = ui.ForegroundInfo("unknown", "unknown")
             self._last_foreground, self._last_foreground_at = info, now
+            self._evidence_pane = pane
             return None, "", info
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
-        info = ui.classify_foreground(cleaned)
-        self._last_foreground, self._last_foreground_at = info, now
-        self._last_pane_class = ui.classify_pane(cleaned)
+        info = self._record_pane_evidence(pane, cleaned, now)
         return screen, cleaned, info
+
+    def _record_pane_evidence(self, pane: str, cleaned: str,
+                              at: Optional[float] = None,
+                              ) -> ui.ForegroundInfo:
+        info = ui.classify_foreground(cleaned)
+        self._last_foreground = info
+        self._last_foreground_at = self.clock() if at is None else at
+        self._last_pane_class = ui.classify_pane(cleaned)
+        self._evidence_pane = pane
+        return info
+
+    @staticmethod
+    def _watch_matches_state(watch: Optional[AutoReplyWatch],
+                             state: State) -> bool:
+        return watch is not None and state.paired \
+            and watch.owner_id == state.owner_id \
+            and watch.chat_id == state.chat_id \
+            and watch.pane == state.pane \
+            and watch.generation == state.generation
 
     @staticmethod
     def _hhmm(epoch: float) -> str:
         return datetime.fromtimestamp(epoch, timezone.utc).strftime(
             "%H:%M UTC")
 
-    def _status_detail_lines(self, state: State) -> list[str]:
-        """Agent/watch/foreground lines: busy vs idle vs done must be
-        distinguishable from Telegram without a manual capture."""
-        lines: list[str] = []
+    def _stale_foreground_suffix(self, now: float) -> str:
+        """Idle/busy headlines rest on the last foreground check;
+        an old check must not read as current truth."""
+        if self._last_foreground_at and \
+                now - self._last_foreground_at \
+                > STATUS_FOREGROUND_STALE_SECONDS:
+            return (f" (checked "
+                    f"{self._hhmm(self._last_foreground_at)} "
+                    "\u2014 may be stale)")
+        return ""
+
+    def _clear_activity(self) -> None:
+        self._last_activity, self._last_activity_at = "", 0.0
+        self._last_activity_age_known = True
+        self._last_activity_expires_at = 0.0
+
+    def _clear_pane_evidence(self) -> None:
+        """Drop foreground/pane-class/last-result evidence. It was
+        observed on a specific pane for a specific owner; after a
+        pane or owner/chat change it must never headline the new
+        pane/owner (e.g. "Idle at PowerShell" on an unchecked
+        pane). Next status capture re-observes from scratch."""
+        self._last_foreground = None
+        self._last_foreground_at = 0.0
+        self._last_pane_class = ""
+        self._last_result = None
+        self._evidence_pane = ""
+        self._clear_activity()
+
+    def _current_activity(self, state: Optional[State] = None,
+                          ) -> tuple[str, float, bool]:
+        """(line, at, age_known) the status would disclose now.
+
+        Finished-watch activity expires after
+        STATUS_ACTIVITY_TTL_SECONDS so pane text does not sit in
+        the pinned card indefinitely; expiry clears it here and
+        _maybe_refresh_status edits the card to match."""
         now = self.clock()
-        if self._auto_reply is not None:
+        if self._auto_reply is not None and \
+                self._auto_reply.last_activity and \
+                (state is None
+                 or self._watch_matches_state(self._auto_reply, state)):
             watch = self._auto_reply
+            return (watch.last_activity, watch.last_activity_at,
+                    watch.activity_age_known)
+        if state is not None and self._evidence_pane != state.pane:
+            return "", 0.0, True
+        if self._waiting_answer is not None or \
+                self._last_result is not None:
+            if self._last_activity and self._last_activity_expires_at \
+                    and now > self._last_activity_expires_at:
+                self._clear_activity()
+                return "", 0.0, True
+            return (self._last_activity, self._last_activity_at,
+                    self._last_activity_age_known)
+        return "", 0.0, True
+
+    def _audit_activity_disclosure(self, state: State,
+                                   activity: str) -> bool:
+        """Audit-before-disclosure for the activity line, like
+        /capture and result cards: hash-only record, fail-closed.
+        False means the caller must render status WITHOUT the
+        activity line (the headline itself is labels only and
+        still answers)."""
+        if not activity:
+            return True
+        try:
+            self.audit.record(
+                "status_activity", outcome="disclosed",
+                generation=state.generation, pane=state.pane,
+                text=activity)
+            return True
+        except MuseTGError:
+            return False
+
+    def _status_lines(self, state: State, *,
+                      include_activity: bool = True,
+                      ) -> tuple[str, list[str]]:
+        """(category, lines): one human headline first, evidence under
+        it. Honest by construction: "working" requires an observed
+        screen change, "quiet" is no observed change for
+        STATUS_QUIET_SECONDS, and a watch with no output yet says so
+        instead of claiming the agent is thinking. Category is the
+        headline kind without ages, for refresh-on-change checks."""
+        now = self.clock()
+        lines: list[str] = []
+        # Evidence/watch bindings are only honoured while they
+        # still match current state: a set-pane/owner change that
+        # lands before the next poll/reconcile must not headline
+        # the new pane/owner from the old one's observations.
+        evidence_ok = self._evidence_pane == state.pane
+        foreground = self._last_foreground if evidence_ok else None
+        pane_class = self._last_pane_class if evidence_ok else ""
+        last_result = self._last_result if evidence_ok else None
+        watch_active = self._auto_reply if \
+            self._watch_matches_state(self._auto_reply, state) else None
+        watch_resume = self._auto_reply_resume if \
+            self._watch_matches_state(
+                self._auto_reply_resume, state) else None
+        waiting = self._waiting_answer if (
+            self._waiting_answer is not None
+            and self._waiting_answer.pane == state.pane
+            and self._waiting_answer.generation == state.generation
+            and self._waiting_answer.owner_id == state.owner_id
+            and self._waiting_answer.chat_id == state.chat_id) else None
+        pending = self.pending if (
+            self.pending is not None
+            and self.pending.pane == state.pane
+            and self.pending.generation == state.generation) else None
+        if not state.paired:
+            category = "unpaired"
+            lines.append("\u26aa Not paired")
+        elif state.paused:
+            category = "paused"
+            lines.append("\u23f8 Paused \u2014 typing blocked")
+            if watch_active is not None:
+                lines.append("Watch: active but paused; it will be "
+                             "cancelled, not resumed")
+        elif waiting is not None:
+            category = "waiting"
+            lines.append("\U0001f534 Waiting for your answer")
+        elif watch_active is not None:
+            watch = watch_active
+            elapsed = format_duration(now - watch.started)
+            if watch.last_change_at is None and not watch.changed:
+                if now - watch.started >= STATUS_QUIET_SECONDS:
+                    category = "quiet"
+                    lines.append(
+                        f"\U0001f7e0 Quiet \u2014 no output yet for "
+                        f"{elapsed} \u00b7 elapsed {elapsed}")
+                    lines.append("Thinking or stuck \u2014 "
+                                 "/capture to check")
+                else:
+                    category = "working"
+                    lines.append(
+                        f"\U0001f7e1 Working \u2014 waiting for first "
+                        f"output \u00b7 elapsed {elapsed}")
+            elif watch.last_change_at is None:
+                # Resumed/kept-waiting before any new poll observed.
+                category = "working"
+                lines.append(
+                    f"\U0001f7e1 Working \u2014 watch resumed, "
+                    f"waiting for new output \u00b7 elapsed {elapsed}")
+            else:
+                quiet_for = now - watch.last_change_at
+                if quiet_for >= STATUS_QUIET_SECONDS:
+                    category = "quiet"
+                    lines.append(
+                        f"\U0001f7e0 Quiet \u2014 no output change "
+                        f"for {format_duration(quiet_for)} "
+                        f"\u00b7 elapsed {elapsed}")
+                    lines.append("Thinking or stuck \u2014 "
+                                 "/capture to check")
+                elif watch.change_time_known:
+                    category = "working"
+                    lines.append(
+                        f"\U0001f7e1 Working \u2014 output changed "
+                        f"{format_duration(quiet_for)} ago "
+                        f"\u00b7 elapsed {elapsed}")
+                elif watch.changed_while_down:
+                    category = "working"
+                    when = ("while watch was timed out"
+                            if watch.resume_reason == "keep_waiting"
+                            else "while relay was down")
+                    lines.append(
+                        f"\U0001f7e1 Working \u2014 output changed "
+                        f"{when} \u00b7 elapsed {elapsed}")
+                else:
+                    category = "working"
+                    lines.append(
+                        f"\U0001f7e1 Working \u2014 watch resumed, "
+                        f"no new output yet \u00b7 elapsed {elapsed}")
+        elif watch_resume is not None:
+            category = "timeout"
+            watch = watch_resume
             lines.append(
-                f"Agent: thinking (watching since "
-                f"{self._hhmm(watch.started)}, "
-                f"{int(max(0.0, now - watch.started))}s elapsed)")
-            lines.append("Watch: watching for result card")
-        elif self._auto_reply_resume is not None:
-            lines.append("Agent: still working at last check "
-                         "(watch timed out)")
-            lines.append("Watch: timed out — Keep waiting on result card")
-        elif self._waiting_answer is not None:
-            lines.append("Agent: waiting for your answer")
-            lines.append("Watch: none (waiting prompt open)")
-        elif self._last_pane_class == "working":
+                "\U0001f7e0 Still working at last check \u2014 watch "
+                f"timed out \u00b7 elapsed "
+                f"{format_duration(now - watch.started)}")
+            lines.append("Tap Keep waiting on the result card to "
+                         "resume watching")
+        elif pending is not None and now <= pending.expires:
+            # Header already renders WAITING for a live approval;
+            # the headline must agree instead of claiming idle.
+            category = "approval-pending"
+            lines.append("\U0001f7e0 Approval pending \u2014 tap "
+                         "Approve or Deny on the approval card")
+        elif foreground is not None \
+                and foreground.kind == "shell" \
+                and foreground.detail == "partial":
+            # Half-typed command at the prompt: typed text would
+            # append to it. Never headline this idle/safe.
+            category = "shell-partial"
             lines.append(
-                f"Agent: busy (pane showed working at "
-                f"{self._hhmm(self._last_foreground_at)}; no watch)")
-            lines.append("Watch: none")
-        elif self._last_result is not None:
-            outcome, at = self._last_result
+                f"\U0001f7e0 {foreground.label} prompt "
+                "has partial input \u2014 sends would append to it"
+                + self._stale_foreground_suffix(now))
+        elif foreground is not None \
+                and foreground.kind == "shell":
+            category = "idle-shell"
             lines.append(
-                f"Agent: idle · last result {outcome} {self._hhmm(at)}")
-            lines.append("Watch: none")
+                f"\U0001f7e2 Idle at {foreground.label} "
+                "\u2014 safe to send a command"
+                + self._stale_foreground_suffix(now))
+        elif foreground is not None \
+                and foreground.kind == "agent" \
+                and foreground.detail == "waiting":
+            category = "waiting-screen"
+            lines.append(
+                "\U0001f534 Waiting prompt on screen \u2014 "
+                "/capture to answer"
+                + self._stale_foreground_suffix(now))
+        elif foreground is not None \
+                and foreground.kind == "agent" \
+                and foreground.detail == "busy":
+            category = "agent-busy"
+            lines.append(
+                "\U0001f7e1 Agent busy \u2014 interrupt hint on "
+                "screen, no watch"
+                + self._stale_foreground_suffix(now))
+        elif foreground is not None \
+                and foreground.kind == "agent":
+            category = "idle-agent"
+            lines.append("\U0001f7e2 Idle \u2014 agent UI ready"
+                         + self._stale_foreground_suffix(now))
+        elif pane_class == "working":
+            # Below shell/agent: those foregrounds are stronger
+            # evidence than the pane heuristic (an agent input box
+            # also classifies as pane "working").
+            category = "busy"
+            lines.append(
+                f"\U0001f7e1 Busy \u2014 pane showed working at "
+                f"{self._hhmm(self._last_foreground_at)}, no watch")
+        elif foreground is not None:
+            category = "idle-unknown"
+            lines.append("\u26aa Foreground unknown \u2014 prose "
+                         "sends will ask first"
+                         + self._stale_foreground_suffix(now))
         else:
-            lines.append("Agent: idle (no watch)")
-            lines.append("Watch: none")
-        if self._last_foreground is not None:
-            info = self._last_foreground
-            label = ("agent UI" if info.kind == "agent"
-                     else info.label if info.kind == "shell"
-                     else "unknown")
-            lines.append(
-                f"Foreground: {label} "
-                f"(checked {self._hhmm(self._last_foreground_at)})")
+            category = "unchecked"
+            lines.append("\u26aa Foreground not checked yet")
+        # Evidence lines.
+        if foreground is not None:
+            info = foreground
+            checked = self._hhmm(self._last_foreground_at)
+            if info.kind == "agent" and info.detail == "busy":
+                label = "agent UI (busy \u2014 interrupt hint)"
+            elif info.kind == "agent" and info.detail == "waiting":
+                label = "agent UI (waiting prompt)"
+            elif info.kind == "agent":
+                label = "agent UI"
+            elif info.kind == "shell" and info.detail == "partial":
+                label = f"{info.label} (partial input typed)"
+            elif info.kind == "shell":
+                label = info.label
+            elif watch_active is not None:
+                # Display label only: safety kind stays "unknown"
+                # and prose still needs the explicit override.
+                label = ("program running, no prompt "
+                         "(prose sends blocked)")
+            else:
+                label = "unknown (prose sends will ask first)"
+            lines.append(f"Foreground: {label} (checked {checked})")
         else:
             lines.append("Foreground: not checked yet")
-        if self.pending is not None:
+        activity, activity_at, age_known = \
+            self._current_activity(state)
+        if activity and include_activity:
+            if age_known:
+                lines.append(
+                    f"Last activity "
+                    f"({format_duration(now - activity_at)} ago): "
+                    f"{activity}")
+            else:
+                lines.append(
+                    f"Last activity (age unknown): {activity}")
+        if last_result is not None and watch_active is None:
+            outcome, at = last_result
+            lines.append(
+                f"Last result: {outcome} at {self._hhmm(at)} "
+                f"({format_duration(now - at)} ago)")
+        if pending is not None:
             lines.append("Pending approval: yes"
-                         if now <= self.pending.expires
+                         if now <= pending.expires
                          else "Pending approval: expired")
         if self._watch_persist_failed:
             lines.append("Watch persistence: FAILED (restart may "
                          "lose the watch)")
-        return lines
+        return category, lines
 
-    def _status_card(self, state: State) -> ui.Card:
-        if state.paused:
+    def _status_detail_lines(self, state: State, *,
+                             include_activity: bool = True,
+                             ) -> list[str]:
+        return self._status_lines(
+            state, include_activity=include_activity)[1]
+
+    def _status_card(self, state: State, *,
+                     include_activity: bool = True,
+                     ) -> tuple[str, ui.Card]:
+        """(category, card). Header coarse state derives from the
+        headline category so the two can never contradict (unknown
+        foreground is not green idle). Pure render: refresh
+        bookkeeping is stamped by _show_status only after the
+        edit actually lands, so a failed edit retries."""
+        category, lines = self._status_lines(
+            state, include_activity=include_activity)
+        if state.paused or category == "paused":
             pane_state = ui.PaneState.PAUSED
-        elif (self.pending is not None
-              and self.clock() <= self.pending.expires) \
-                or self._waiting_answer is not None:
+        elif category in ("waiting", "waiting-screen",
+                          "approval-pending"):
             pane_state = ui.PaneState.WAITING
-        elif self._auto_reply is not None:
+        elif category in ("working", "busy", "agent-busy"):
             pane_state = ui.PaneState.WORKING
-        else:
+        elif category in ("quiet", "timeout", "shell-partial"):
+            pane_state = ui.PaneState.ATTENTION
+        elif category in ("idle-shell", "idle-agent"):
             pane_state = ui.PaneState.IDLE
-        return ui.render_status_card(
+        else:  # idle-unknown, unchecked, unpaired
+            pane_state = ui.PaneState.UNKNOWN
+        return category, ui.render_status_card(
             pane_label=state.pane or "(no pane)",
             agent_label=self._agent_label, state=pane_state,
             updated_label=datetime.fromtimestamp(
                 self.clock(), timezone.utc).strftime("%H:%M UTC"),
             paused=state.paused,
             generation=state.generation,
-            detail_lines=tuple(self._status_detail_lines(state)))
+            detail_lines=tuple(lines))
+
+    # -- status-card bookkeeping / retry -------------------------------
+
+    def _persist_status_bookkeeping(self, mutator) -> bool:
+        """Reload-modify-save status ids/pending clears only.
+        Retries once on a concurrent generation bump. Best-effort:
+        memory retry state still applies if this fails."""
+        for _attempt in range(2):
+            try:
+                fresh = self.store.load()
+                mutator(fresh)
+                self.store.save(fresh)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _schedule_clear_retry(self, chat_id: int, message_id: int,
+                              pane_label: Optional[str], reason: str,
+                              *, delay: float) -> None:
+        self._status_clear_retries[(chat_id, message_id)] = {
+            "pane": pane_label, "reason": reason,
+            "next_at": self.clock() + delay,
+            "backoff": min(delay * 2, STATUS_RETRY_MAX_SECONDS)
+            if delay else STATUS_RETRY_INITIAL_SECONDS,
+        }
+
+    def _add_pending_clear_persisted(self, chat_id: int,
+                                     message_id: int) -> None:
+        def mutate(fresh: State) -> None:
+            pair = (chat_id, message_id)
+            if pair not in fresh.pending_status_clears:
+                fresh.pending_status_clears.append(pair)
+                del fresh.pending_status_clears[:-500]
+            # The card is no longer the current status card: its
+            # ids must never be adopted by a later pairing.
+            if fresh.status_message_id == message_id and \
+                    fresh.status_chat_id in (None, chat_id):
+                fresh.status_message_id = None
+                fresh.status_chat_id = None
+        self._persist_status_bookkeeping(mutate)
+
+    def _remove_pending_clear_persisted(self, chat_id: int,
+                                        message_id: int) -> None:
+        def mutate(fresh: State) -> None:
+            pair = (chat_id, message_id)
+            if pair in fresh.pending_status_clears:
+                fresh.pending_status_clears.remove(pair)
+        self._persist_status_bookkeeping(mutate)
+
+    def _attempt_clear_edit(self, chat_id: int, message_id: int,
+                            pane_label: Optional[str],
+                            reason: str) -> bool:
+        card = ui.render_status_card(
+            pane_label=pane_label or "(no pane)",
+            agent_label=self._agent_label,
+            state=ui.PaneState.UNKNOWN,
+            updated_label=datetime.fromtimestamp(
+                self.clock(), timezone.utc).strftime("%H:%M UTC"),
+            paused=True, generation=None, detail_lines=(reason,))
+        try:
+            if self._status_mgr is not None and \
+                    self._status_mgr.chat_id == chat_id and \
+                    self._status_mgr.message_id == message_id:
+                # No recreate: a deleted card is already clear,
+                # and a terminal card must not be re-sent into
+                # an unpaired/previous-owner chat.
+                self._status_mgr.show(card, force=True,
+                                      recreate_if_missing=False)
+            else:
+                self.telegram.edit_card(chat_id, message_id, card)
+            return True
+        except Exception as exc:
+            # Card already deleted (pin/edit not-found): nothing
+            # is pinned, so the clear has landed — retrying the
+            # dead id would loop forever.
+            return ui.is_missing_message_error(exc)
+
+    def _clear_status_card(self, chat_id: Optional[int],
+                           message_id: Optional[int],
+                           pane_label: Optional[str],
+                           reason: str) -> bool:
+        """Edit the pinned card to a terminal, activity-free state
+        (unpair/owner change) so pane text and live-looking
+        buttons do not stay pinned. Buttons render stale
+        (generation=None). NOT single-shot: a failed edit is
+        persisted (ids only) and retried with backoff by
+        _process_status_retries, across restart and re-pair.
+        Returns True when the clear landed (or no card exists)."""
+        if chat_id is None or message_id is None:
+            if self._status_mgr is not None and \
+                    (chat_id is None
+                     or self._status_mgr.chat_id == chat_id):
+                self._status_mgr = None
+                self._status_category = ""
+            return True
+        entry = self._status_clear_retries.get((chat_id, message_id))
+        if entry is not None and entry["next_at"] > self.clock():
+            return False  # backing off; retry processor owns it
+        landed = self._attempt_clear_edit(
+            chat_id, message_id, pane_label, reason)
+        if self._status_mgr is not None and \
+                self._status_mgr.chat_id == chat_id:
+            # Discard either way: on failure the retry queue owns
+            # the clear, and the manager's coalesced pending card
+            # must never tick-resurrect over it.
+            self._status_mgr = None
+            self._status_category = ""
+        if landed:
+            self._status_clear_retries.pop((chat_id, message_id), None)
+            self._remove_pending_clear_persisted(chat_id, message_id)
+            return True
+        self._add_pending_clear_persisted(chat_id, message_id)
+        self._schedule_clear_retry(
+            chat_id, message_id, pane_label, reason,
+            delay=STATUS_RETRY_INITIAL_SECONDS)
+        return False
+
+    def _process_status_retries(self) -> None:
+        """Retry failed status clear/refresh edits with backoff.
+        Seeds clear retries from persisted ids (local unpair while
+        the daemon was down, restart, re-pair to a new owner).
+        Never raises."""
+        now = self.clock()
+        try:
+            state = self.store.load()
+        except Exception:
+            return
+        for chat_id, message_id in state.pending_status_clears:
+            if (chat_id, message_id) not in self._status_clear_retries:
+                self._schedule_clear_retry(
+                    chat_id, message_id, None,
+                    "\u26aa Status cleared", delay=0.0)
+        for (chat_id, message_id), entry in list(
+                self._status_clear_retries.items()):
+            if now < entry["next_at"]:
+                continue
+            if state.paired and chat_id == state.chat_id and \
+                    message_id == state.status_message_id and \
+                    state.status_chat_id in (None, chat_id):
+                # Same chat re-paired and this is again the current
+                # card: overwriting it with current status is the
+                # clear; a terminal edit would kill the live card.
+                if self._show_status(state, force=True):
+                    self._status_clear_retries.pop(
+                        (chat_id, message_id), None)
+                    self._remove_pending_clear_persisted(
+                        chat_id, message_id)
+                else:
+                    entry["next_at"] = now + entry["backoff"]
+                    entry["backoff"] = min(
+                        entry["backoff"] * 2, STATUS_RETRY_MAX_SECONDS)
+                continue
+            if self._attempt_clear_edit(
+                    chat_id, message_id, entry["pane"],
+                    entry["reason"]):
+                if self._status_mgr is not None and \
+                        self._status_mgr.chat_id == chat_id and \
+                        self._status_mgr.message_id == message_id:
+                    self._status_mgr = None
+                    self._status_category = ""
+                self._status_clear_retries.pop(
+                    (chat_id, message_id), None)
+                self._remove_pending_clear_persisted(
+                    chat_id, message_id)
+            else:
+                entry["next_at"] = now + entry["backoff"]
+                entry["backoff"] = min(
+                    entry["backoff"] * 2, STATUS_RETRY_MAX_SECONDS)
+                self._add_pending_clear_persisted(chat_id, message_id)
+        if self._status_refresh_retry_at and \
+                now >= self._status_refresh_retry_at:
+            self._status_refresh_retry_at = 0.0
+            try:
+                state = self.store.load()
+            except Exception:
+                return
+            if state.paired:
+                # Renders fresh state; failure reschedules itself.
+                self._show_status(state, force=True)
 
     def _show_status(self, state: State, *, force: bool = False,
                      create_if_missing: bool = False,
-                     capture_foreground: bool = False) -> None:
+                     capture_foreground: bool = False) -> bool:
         """Create/pin or edit the pinned status card; persist its id.
-        Best-effort: a Telegram UI failure must not break commands.
+        Best-effort: a Telegram UI failure must not break commands,
+        but it is retried with backoff (see _process_status_retries)
+        so an expiry/pause edit cannot strand pane text pinned.
         Creation only on pair//status so a fresh status message never
-        buries a just-sent approval/result card."""
+        buries a just-sent approval/result card. The activity line
+        is pane text: it is audited fail-closed before the edit,
+        and suppressed (headline still shows) if audit fails.
+        Returns True when the card was shown/coalesced/unchanged."""
         if not state.paired:
-            return
+            return False
         if not create_if_missing and self._status_mgr is None \
                 and state.status_message_id is None:
-            return
+            return False
         if capture_foreground and state.pane:
             # Derived label only; throttled inside. Audit best-effort:
             # status must answer even if the audit disk is full.
@@ -1050,33 +1629,231 @@ class Daemon:
                 "status_foreground", outcome="checked",
                 generation=state.generation, pane=state.pane)
             self._capture_foreground(state.pane)
+        activity = self._current_activity(state)[0]
+        include_activity = self._audit_activity_disclosure(
+            state, activity)
+        category, card = self._status_card(
+            state, include_activity=include_activity)
         try:
-            if self._status_mgr is None or \
+            if self._status_mgr is not None and \
                     self._status_mgr.chat_id != state.chat_id:
+                # Owner/chat changed under us: clear the old card
+                # instead of editing it or tick-resurrecting its
+                # coalesced pending card into the old chat.
+                old_mgr, self._status_mgr = self._status_mgr, None
+                if old_mgr.message_id is not None:
+                    self._clear_status_card(
+                        old_mgr.chat_id, old_mgr.message_id, None,
+                        "\u26aa Status cleared \u2014 pairing changed")
+            if state.status_message_id is not None and \
+                    state.status_chat_id not in (None, state.chat_id):
+                # Persisted card belongs to a previous chat: never
+                # adopt its id into this chat; clear it instead.
+                self._clear_status_card(
+                    state.status_chat_id, state.status_message_id,
+                    None,
+                    "\u26aa Status cleared \u2014 pairing changed")
+                state = self.store.load()
+                if not state.paired:
+                    return False
+            if self._status_mgr is None:
                 transport = _StatusTransport(self.telegram)
                 self._status_mgr = ui.StatusCardManager(
                     transport, state.chat_id, clock=self.clock)
-                if state.status_message_id is not None:
-                    self._status_mgr.message_id = state.status_message_id
+                if state.status_message_id is not None and \
+                        state.status_chat_id in (None, state.chat_id):
+                    self._status_mgr.message_id = \
+                        state.status_message_id
             try:
-                self._status_mgr.show(self._status_card(state),
-                                      force=force)
+                self._status_mgr.show(card, force=force)
             except Exception as exc:
-                if "message to edit not found" not in str(exc).lower() \
-                        and "message_id_invalid" not in str(exc).lower():
+                if not ui.is_missing_message_error(exc):
                     raise
-                # Pinned card was deleted: recreate + re-pin once.
+                # Pinned card was deleted (pin/edit not-found;
+                # manager normally recreates itself, this is the
+                # belt-and-braces path): recreate + re-pin once.
                 self._status_mgr.message_id = None
                 self._status_mgr._pinned = False
                 self._status_mgr._last_card = None
-                self._status_mgr.show(self._status_card(state),
-                                      force=True)
-            if self._status_mgr.message_id != state.status_message_id:
-                fresh = self.store.load()
-                fresh.status_message_id = self._status_mgr.message_id
-                self.store.save(fresh)
+                self._status_mgr.show(card, force=True)
+            # Stamp only after the edit landed (or coalesced into
+            # the manager, which retries on tick): a failed edit
+            # must not suppress the category-change retry.
+            self._status_category = category
+            self._status_refreshed_at = self.clock()
+            self._status_refresh_retry_at = 0.0
+            self._status_refresh_backoff = STATUS_RETRY_INITIAL_SECONDS
+            message_id = self._status_mgr.message_id
+            chat_id = state.chat_id
+
+            def mutate(fresh: State) -> None:
+                pair = (chat_id, message_id)
+                if fresh.paired and fresh.chat_id == chat_id:
+                    fresh.status_message_id = message_id
+                    fresh.status_chat_id = chat_id
+                    if pair in fresh.pending_status_clears:
+                        fresh.pending_status_clears.remove(pair)
+                elif pair not in fresh.pending_status_clears:
+                    # Owner changed mid-render: this card is now a
+                    # previous owner's card awaiting clear, never
+                    # the current status card.
+                    fresh.pending_status_clears.append(pair)
+                    del fresh.pending_status_clears[:-500]
+            if not self._persist_status_bookkeeping(mutate):
+                raise MuseTGError("status card id not persisted")
+            self._status_clear_retries.pop((chat_id, message_id), None)
+            return True
         except Exception:
-            pass
+            # Retry with backoff instead of stranding the old card
+            # (activity line included) until some unrelated event.
+            delay = self._status_refresh_backoff
+            self._status_refresh_retry_at = self.clock() + delay
+            self._status_refresh_backoff = min(
+                delay * 2, STATUS_RETRY_MAX_SECONDS)
+            return False
+
+    @staticmethod
+    def _state_snapshot(state: State) -> tuple:
+        return (state.paired, state.paused, state.generation,
+                state.pane, state.chat_id, state.owner_id,
+                state.status_chat_id, state.status_message_id,
+                tuple(state.pending_status_clears))
+
+    def _reconcile_local_state(self) -> None:
+        """Notice local CLI state changes on the poll cycle.
+
+        Local pause/unpair/set-pane bump the generation in another
+        process; without this the pinned card (and any activity
+        line on it) goes stale until the next Telegram update.
+        Owner/chat and pane transitions also drop pane evidence
+        observed under the old binding. Never raises."""
+        try:
+            state = self.store.load()
+        except Exception:
+            return
+        snapshot = self._state_snapshot(state)
+        previous = self._last_seen_state
+        self._last_seen_state = snapshot
+        # Status ids/pending clears alone changing is our own card
+        # bookkeeping, not a local control change.
+        if previous is None or previous[:6] == snapshot[:6]:
+            return
+        was_paired, was_paused, _gen, was_pane, was_chat, was_owner, \
+            was_status_chat, was_status_id, _clears = previous
+        if was_paired and not state.paired:
+            # Local unpair: revoke in-memory bindings, drop pane
+            # evidence, and clear the pinned card in the old chat.
+            # (CLI unpair also persisted the ids as a pending
+            # clear, so a failed edit here still retries.)
+            if self._status_mgr is not None and \
+                    self._status_mgr.chat_id == was_chat and \
+                    self._status_mgr.message_id is not None:
+                message_id = self._status_mgr.message_id
+            elif was_status_chat in (None, was_chat):
+                message_id = was_status_id
+            else:
+                message_id = None
+            self.pending = None
+            self._waiting_answer = None
+            self._result_cards.clear()
+            self._cancel_auto_reply()
+            self._clear_pane_evidence()
+            self._clear_status_card(
+                was_chat, message_id, was_pane,
+                "\u26aa Unpaired \u2014 status cleared")
+            return
+        if not state.paired:
+            if was_pane != state.pane:
+                self._clear_pane_evidence()
+            return
+        owner_changed = was_paired and (
+            was_owner != state.owner_id or was_chat != state.chat_id)
+        if owner_changed or not was_paired:
+            # Unpair+re-pair (possibly to a different owner) inside
+            # one poll cycle lands here, not in the unpair branch:
+            # the old owner's card/evidence must not carry over.
+            self.pending = None
+            self._waiting_answer = None
+            self._result_cards.clear()
+            self._cancel_auto_reply()
+            self._clear_pane_evidence()
+            if was_paired:
+                if self._status_mgr is not None and \
+                        self._status_mgr.chat_id == was_chat and \
+                        self._status_mgr.message_id is not None:
+                    message_id = self._status_mgr.message_id
+                elif was_status_chat in (None, was_chat):
+                    message_id = was_status_id
+                else:
+                    message_id = None
+                self._clear_status_card(
+                    was_chat, message_id, was_pane,
+                    "\u26aa Status cleared \u2014 pairing changed")
+            self._show_status(state, force=True)
+            return
+        if was_pane != state.pane:
+            # Local set-pane: evidence was observed on the old
+            # pane and must not headline the new, unchecked one.
+            self.pending = None
+            self._waiting_answer = None
+            self._cancel_auto_reply()
+            self._clear_pane_evidence()
+        elif not was_paused and state.paused:
+            # Local pause: mirror Telegram pause.
+            self.pending = None
+            self._waiting_answer = None
+            self._cancel_auto_reply()
+        self._show_status(state, force=True)
+
+    def _refresh_status_if_state_changed(self, state: State) -> None:
+        """Immediate pinned-card refresh on a headline-category
+        change (working->quiet, done, waiting). The card manager
+        still throttles/coalesces edits and skips unchanged text.
+        A failed edit backs off instead of retrying every poll."""
+        if self._status_refresh_retry_at > self.clock():
+            return
+        category, _lines = self._status_lines(state)
+        if category != self._status_category:
+            self._show_status(state)
+
+    def _maybe_refresh_status(self) -> None:
+        """Poll-cycle status upkeep, never raises:
+        - reconcile local CLI pause/unpair/set-pane/owner changes;
+        - retry failed status clear/refresh edits with backoff;
+        - expire finished-watch activity off the pinned card;
+        - age tick while a watch runs: at most one edit per
+          STATUS_REFRESH_SECONDS, manager suppresses unchanged."""
+        self._reconcile_local_state()
+        self._process_status_retries()
+        now = self.clock()
+        if self._status_refresh_retry_at > now:
+            return  # backing off; retry processor owns the next try
+        activity_expired = bool(
+            self._last_activity and self._last_activity_expires_at
+            and now > self._last_activity_expires_at
+            and self._auto_reply is None)
+        if activity_expired:
+            self._clear_activity()
+            try:
+                state = self.store.load()
+            except Exception:
+                return
+            if state.paired:
+                # Failure schedules a backoff retry in _show_status;
+                # the activity is already out of memory, so the
+                # retry renders without it.
+                self._show_status(state, force=True)
+            return
+        if self._auto_reply is None:
+            return
+        if now - self._status_refreshed_at < STATUS_REFRESH_SECONDS:
+            return
+        try:
+            state = self.store.load()
+        except Exception:
+            return
+        if state.paired:
+            self._show_status(state)
 
     # -- watch persistence + startup reconciliation ----------------------
 
@@ -1186,7 +1963,11 @@ class Daemon:
                 changed=raw["changed"],
                 # Transcript is pane text, never persisted: a resumed
                 # result is honestly labelled truncated.
-                transcript_truncated=True)
+                transcript_truncated=True,
+                # First post-restart screen may differ because
+                # output changed while the relay was down.
+                first_observation_pending=True,
+                resume_reason="restart")
             if watch.stable < 0 or watch.generation < 0:
                 raise ValueError("negative")
             return watch, raw["resume"], False
@@ -1236,7 +2017,28 @@ class Daemon:
         if not state.paired:
             if watch is not None or corrupt:
                 self._clear_persisted_watch()  # unpaired while down
+            # Local unpair while the daemon was down preserved the
+            # pinned card's ids as a pending clear: land it now
+            # (retried with backoff if Telegram refuses), instead
+            # of stranding the activity line pinned indefinitely.
+            if state.status_message_id is not None and \
+                    state.status_chat_id is not None:
+                self._clear_status_card(
+                    state.status_chat_id, state.status_message_id,
+                    state.pane,
+                    "\u26aa Unpaired \u2014 status cleared")
+            for chat_id, message_id in list(
+                    state.pending_status_clears):
+                self._clear_status_card(
+                    chat_id, message_id, state.pane,
+                    "\u26aa Unpaired \u2014 status cleared")
+            self._process_status_retries()
             return
+        # Paired (possibly re-paired to a new owner while down):
+        # clear any previous owner's pinned card before showing
+        # this owner's status. Same-chat pending clears are
+        # overwritten by the status refresh below.
+        self._process_status_retries()
         notice: Optional[str] = None
         must_report = False  # lost/corrupt: never throttled away
         resume_card_watch: Optional[AutoReplyWatch] = None
@@ -1284,7 +2086,11 @@ class Daemon:
         now = self.clock()
         if not must_report and now - state.last_startup_notice_at \
                 < STARTUP_NOTICE_MIN_INTERVAL:
-            return  # crash-loop throttle (watch already resumed above)
+            # Crash-loop throttle (watch already resumed above).
+            # Still refresh the pinned card: a pre-restart card may
+            # carry an activity line this process no longer holds.
+            self._show_status(state, force=True)
+            return
         try:
             self._reply(state.chat_id, notice)
         except Exception:
@@ -1399,6 +2205,25 @@ class Daemon:
                 "pair", outcome="bad_code",
                 generation=state.generation, user_id=user_id)
             return True  # silence: do not confirm a live pairing window
+        # A previous owner's pinned card/evidence must not carry
+        # over: remember its ids for clearing, drop pane evidence,
+        # and never adopt the old card id into the new chat.
+        old_status = None
+        if state.status_message_id is not None and \
+                state.status_chat_id not in (None, chat_id):
+            old_status = (state.status_chat_id,
+                          state.status_message_id)
+            state.status_message_id = None
+            state.status_chat_id = None
+        self.pending = None
+        self._waiting_answer = None
+        self._result_cards.clear()
+        self._cancel_auto_reply()
+        self._clear_pane_evidence()
+        if self._status_mgr is not None and \
+                self._status_mgr.chat_id != chat_id:
+            self._status_mgr = None
+            self._status_category = ""
         state.owner_id, state.chat_id = user_id, chat_id
         state.pairing_hash = None
         state.pairing_attempts = 0
@@ -1407,6 +2232,13 @@ class Daemon:
         self.audit.record("pair", outcome="paired",
                           generation=state.generation, user_id=user_id)
         self.store.save(state)
+        if old_status is not None:
+            # After the pairing save, so the pending-clear
+            # bookkeeping cannot be overwritten by it.
+            self._clear_status_card(
+                old_status[0], old_status[1], None,
+                "\u26aa Status cleared \u2014 pairing changed")
+        self._process_status_retries()
         pane_note = (f"Pane: {state.pane}" if state.pane else
                      "No pane set yet: run `muse-tg set-pane <session>` "
                      "on the PC.")
@@ -1451,11 +2283,17 @@ class Daemon:
                     "status_foreground", outcome="checked",
                     generation=state.generation, pane=state.pane)
                 self._capture_foreground(state.pane)
-            detail = "\n".join(self._status_detail_lines(state))
+            # Activity line is pane text: audit fail-closed before
+            # disclosing it in the reply (headline still answers).
+            include_activity = self._audit_activity_disclosure(
+                state, self._current_activity(state)[0])
+            detail = "\n".join(self._status_detail_lines(
+                state, include_activity=include_activity))
             self._reply(chat_id,
+                        f"{detail}\n"
+                        f"Details:\n"
                         f"paired: yes\npane: {state.pane or '(not set)'}\n"
                         f"paused: {state.paused}\n"
-                        f"{detail}\n"
                         f"generation: {state.generation}")
             self._show_status(state, force=True, create_if_missing=True)
         elif command == "/capture":
@@ -1491,6 +2329,10 @@ class Daemon:
             self.audit.record_best_effort(
                 "kill", outcome="daemon_stopping",
                 generation=state.generation, pane=state.pane)
+            # Refresh pinned card (paused, activity cleared by the
+            # cancel above) before stopping, so no pane text or
+            # live-looking headline stays pinned.
+            self._show_status(state, force=True)
             self._reply(chat_id, "Killed. Daemon stopping and staying paused; "
                                  "restart it locally on the PC to continue.")
             return False
@@ -1501,11 +2343,51 @@ class Daemon:
             self.pending = None
             self._cancel_auto_reply()
             self._waiting_answer = None
+            self._clear_pane_evidence()
             self._resolve_approval_card(chat_id, "superseded", "(unpaired)")
-            self._status_mgr = None
+            # Clear the pinned card before dropping its id: no
+            # activity line or live-looking buttons stay pinned
+            # in the now-unpaired chat. A failed clear persists
+            # the ids as a pending clear and retries with
+            # backoff; reload so that bookkeeping is not
+            # overwritten by the unpair save below. Prefer the
+            # manager's id like the reconcile paths: manager and
+            # persisted state can diverge (manager holds the
+            # activity card, state id None), and clearing only
+            # the persisted id would strand that card. If both
+            # ids exist and differ, clear both. Each id must be
+            # cleared in the chat its card actually lives in:
+            # the persisted card may belong to a previous chat
+            # (unpair as first command after restart/re-pair,
+            # before _show_status reconciles it), and clearing
+            # it in the current chat would edit a wrong/nonexistent
+            # message, read as landed, and strand the real card.
+            clear_pairs = []
+            if self._status_mgr is not None and \
+                    self._status_mgr.message_id is not None:
+                clear_pairs.append((self._status_mgr.chat_id,
+                                    self._status_mgr.message_id))
+            if state.status_message_id is not None:
+                pair = (state.status_chat_id or chat_id,
+                        state.status_message_id)
+                if pair not in clear_pairs:
+                    clear_pairs.append(pair)
+            if not clear_pairs:
+                self._clear_status_card(
+                    chat_id, None, state.pane,
+                    "\u26aa Unpaired \u2014 status cleared")
+            for card_chat, message_id in clear_pairs:
+                self._clear_status_card(
+                    card_chat, message_id, state.pane,
+                    "\u26aa Unpaired \u2014 status cleared")
             self._result_cards.clear()
+            try:
+                state = self.store.load()
+            except Exception:
+                pass
             state.owner_id = state.chat_id = None
             state.status_message_id = None
+            state.status_chat_id = None
             state.pairing_hash = None
             state.pairing_expires = 0.0
             state.pairing_attempts = 0
@@ -1546,9 +2428,7 @@ class Daemon:
                                  "Check `muse-tg doctor` on the PC.")
             return
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
-        self._last_foreground = ui.classify_foreground(cleaned)
-        self._last_foreground_at = self.clock()
-        self._last_pane_class = ui.classify_pane(cleaned)
+        self._record_pane_evidence(state.pane, cleaned)
         raw = ui.tail_lines(
             ui.clean_pane_text(sanitize_pane(screen)),
             ui.RAW_TAIL_MAX)
@@ -1588,6 +2468,7 @@ class Daemon:
     def _cancel_auto_reply(self) -> None:
         self._auto_reply = None
         self._auto_reply_resume = None
+        self._clear_activity()
         self._clear_persisted_watch()
 
     def _start_auto_reply(self, state: State, chat_id: int,
@@ -1603,6 +2484,7 @@ class Daemon:
             transcript_seeded=bool(baseline.strip()),
             needs_rebaseline=not baseline.strip())
         self._auto_reply_resume = None
+        self._clear_activity()
         self._persist_watch()
         self.audit.record_best_effort(
             "auto_reply", outcome="watching",
@@ -1647,6 +2529,12 @@ class Daemon:
                 or state.pane != watch.pane
                 or state.generation != watch.generation):
             self._cancel_auto_reply()
+            # Local pause/unpair/pane change noticed here: refresh
+            # or clear the pinned card instead of leaving the
+            # activity line pinned under a stale headline.
+            self._reconcile_local_state()
+            if state.paired:
+                self._show_status(state, force=True)
             return
         watch.next_poll = now + AUTO_REPLY_POLL_SECONDS
         try:
@@ -1656,14 +2544,13 @@ class Daemon:
                 self._fire_auto_reply(state, watch, "timeout", "")
             return  # transient bridge failure: retry next poll
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
-        self._last_foreground = ui.classify_foreground(cleaned)
-        self._last_foreground_at = now
-        self._last_pane_class = ui.classify_pane(cleaned)
+        self._record_pane_evidence(watch.pane, cleaned, now)
         digest = _sha256(cleaned)
         if watch.needs_rebaseline:
             # Baseline capture failed at send time: adopt this screen
             # as baseline rather than firing on pre-existing output.
             watch.needs_rebaseline = False
+            watch.first_observation_pending = False
             watch.baseline_hash = digest
             watch.transcript = [l for l in cleaned.split("\n")
                                 if l.strip()]
@@ -1676,8 +2563,45 @@ class Daemon:
             return
         self._stitch_watch(watch, screen,
                            new_output=digest != watch.baseline_hash)
+        # Status evidence (memory-only): a real observed change is
+        # a new hash vs the previous poll, or first output vs the
+        # baseline on a fresh watch. A resumed / kept-waiting
+        # watch's first observation proves nothing about WHEN the
+        # screen changed: it only anchors "no change since", the
+        # activity age is unknown, and a screen that already
+        # differs from the last pre-downtime hash is labelled
+        # changed-while-down, never "changed 0s ago".
+        prev_hash, was_changed = watch.last_hash, watch.changed
         if digest != watch.baseline_hash:
             watch.changed = True
+        if watch.first_observation_pending:
+            watch.first_observation_pending = False
+            if watch.changed:
+                # Only a diff vs the last observed screen proves
+                # the change happened while down/timed out. With
+                # no previous hash, timing is unknown and the
+                # headline must not claim otherwise.
+                watch.changed_while_down = bool(
+                    prev_hash and digest != prev_hash)
+                watch.last_change_at = now
+                watch.change_time_known = False
+                watch.last_activity = activity_line(cleaned)
+                watch.last_activity_at = 0.0
+                watch.activity_age_known = False
+        elif (prev_hash and digest != prev_hash) or (
+                not prev_hash and not was_changed
+                and digest != watch.baseline_hash):
+            watch.last_change_at, watch.change_time_known = now, True
+            watch.changed_while_down = False
+            watch.last_activity = activity_line(cleaned)
+            watch.last_activity_at = now
+            watch.activity_age_known = True
+        elif watch.last_change_at is None and watch.changed:
+            watch.last_change_at, watch.change_time_known = now, False
+            if not watch.last_activity:
+                watch.last_activity = activity_line(cleaned)
+                watch.last_activity_at = 0.0
+                watch.activity_age_known = False
         if digest == watch.last_hash:
             watch.stable += 1
         else:
@@ -1693,8 +2617,10 @@ class Daemon:
                 self._fire_auto_reply(state, watch, "timeout", screen)
             return
         if not watch.changed:
+            self._refresh_status_if_state_changed(state)
             return  # pre-existing prompt/error must not fire
         if outcome == "working" or watch.stable < AUTO_REPLY_STABLE_POLLS:
+            self._refresh_status_if_state_changed(state)
             return
         self._fire_auto_reply(state, watch, outcome, screen)
 
@@ -1715,10 +2641,19 @@ class Daemon:
             self._stitch_watch(
                 watch, screen,
                 new_output=_sha256(cleaned) != watch.baseline_hash)
-            self._last_foreground = ui.classify_foreground(cleaned)
-            self._last_foreground_at = self.clock()
-            self._last_pane_class = ui.classify_pane(cleaned)
+            self._record_pane_evidence(watch.pane, cleaned)
+        self._evidence_pane = watch.pane
         self._last_result = (outcome, self.clock())
+        # Keep the watch's last activity (shown aged, or age
+        # unknown after a resume) for idle status; memory-only
+        # like the watch itself, and it expires so pane text does
+        # not stay pinned in the status card indefinitely.
+        self._last_activity = watch.last_activity
+        self._last_activity_at = watch.last_activity_at
+        self._last_activity_age_known = watch.activity_age_known
+        self._last_activity_expires_at = (
+            self.clock() + STATUS_ACTIVITY_TTL_SECONDS
+            if watch.last_activity else 0.0)
         # Summary/raw come from the stitched transcript (periodic
         # captures), not just the final screen, so a long review's
         # grade/blockers survive scrolling. Waiting choices stay
@@ -1993,7 +2928,25 @@ class Daemon:
                 watch.started = now
                 watch.deadline = now + AUTO_REPLY_TIMEOUT_SECONDS
                 watch.next_poll = now + AUTO_REPLY_POLL_SECONDS
-                watch.last_hash, watch.stable = "", 0
+                # Preserve last_hash (the screen at timeout): only
+                # a first poll that differs from it proves output
+                # changed while timed out. Resetting it would label
+                # an unchanged screen as changed. Stable restarts
+                # so Done still needs two identical polls.
+                watch.stable = 0
+                # New elapsed window: stale change/activity evidence
+                # from before the timeout must not read as current,
+                # including the daemon copy shown in idle status.
+                # First poll after resume is age-unknown evidence:
+                # output may have changed while timed out.
+                watch.last_change_at = None
+                watch.change_time_known = True
+                watch.last_activity, watch.last_activity_at = "", 0.0
+                watch.activity_age_known = True
+                watch.first_observation_pending = True
+                watch.changed_while_down = False
+                watch.resume_reason = "keep_waiting"
+                self._clear_activity()
                 # Keep changed/baseline: resumed watch must still not
                 # fire on the unchanged pre-send screen.
                 self._auto_reply, self._auto_reply_resume = watch, None
@@ -2384,10 +3337,13 @@ class Daemon:
                           file=sys.stderr)
                     return 0
                 try:
-                    # Shorten long-poll while auto-reply watching so
-                    # result cards are not delayed by a 30s poll.
+                    # Shorten long-poll while auto-reply watching
+                    # (or a status clear/refresh retry is pending)
+                    # so cards/retries are not delayed by a 30s poll.
                     effective = (min(poll_timeout, 5)
                                  if self._auto_reply is not None
+                                 or self._status_clear_retries
+                                 or self._status_refresh_retry_at
                                  else poll_timeout)
                     updates = self.telegram.get_updates(self.offset, effective)
                     backoff = 1.0
@@ -2422,6 +3378,10 @@ class Daemon:
                     self._poll_auto_reply()
                 except Exception:
                     pass  # watch is best-effort; never kill the daemon
+                try:
+                    self._maybe_refresh_status()
+                except Exception:
+                    pass  # status ages are best-effort, never fatal
                 if self._status_mgr is not None:
                     try:
                         self._status_mgr.tick()
@@ -2504,6 +3464,49 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _save_preserving_bookkeeping(store: StateStore, state: State,
+                                 *, preserve_status_ids: bool = True
+                                 ) -> None:
+    """CLI save that merges daemon status bookkeeping in.
+
+    Bookkeeping saves (status card id, pending clears) do not bump
+    the generation, so the generation check in StateStore.save
+    cannot see them: a CLI command saving a copy loaded before
+    the daemon recorded a pending clear would silently drop it.
+    Reload and merge that bookkeeping in when only bookkeeping
+    moved (same base generation); a real concurrent security
+    change still fails the generation check in save(). This
+    narrows the clobber window to the milliseconds between the
+    reload and the save -- a bookkeeping save landing inside
+    that window can still be overwritten -- it does not close
+    it entirely."""
+    try:
+        fresh = store.load()
+    except Exception:
+        fresh = None
+    if fresh is not None and \
+            fresh.generation == state._base_generation:
+        merged = list(fresh.pending_status_clears)
+        for pair in state.pending_status_clears:
+            if pair not in merged:
+                merged.append(pair)
+        if preserve_status_ids:
+            state.status_message_id = fresh.status_message_id
+            state.status_chat_id = fresh.status_chat_id
+        elif fresh.status_message_id is not None:
+            # Caller drops the status ids (unpair): a card the
+            # daemon recorded after the CLI reload must become a
+            # pending clear, not vanish with its id.
+            card_chat = fresh.status_chat_id \
+                if fresh.status_chat_id is not None else fresh.chat_id
+            if card_chat is not None:
+                pair = (card_chat, fresh.status_message_id)
+                if pair not in merged:
+                    merged.append(pair)
+        state.pending_status_clears = merged[-500:]
+    store.save(state)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     home = Path(args.home).expanduser() if args.home else default_home()
@@ -2527,7 +3530,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "locally before switching bots")
             TokenStore(home).save(token)
             state.bot_username = username
-            store.save(state)
+            _save_preserving_bookkeeping(store, state)
             audit.record_best_effort("login", outcome="token_stored",
                                      generation=state.generation)
             print(f"Token for @{username} stored (DPAPI-encrypted, this "
@@ -2545,6 +3548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "pair":
+            state = store.load()  # fresh: daemon bookkeeping/security
             if state.paired:
                 raise MuseTGError(
                     "already paired; run `muse-tg unpair` locally first")
@@ -2559,7 +3563,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state.bump()
             audit.record("pair", outcome="code_issued",
                          generation=state.generation)
-            store.save(state)
+            _save_preserving_bookkeeping(store, state)
             print("Start the daemon (`muse-tg run`) if it is not running, "
                   "then send this to your bot in Telegram within 10 minutes:")
             print(f"  /start {code}")
@@ -2568,6 +3572,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "set-pane":
+            state = store.load()  # fresh: daemon bookkeeping/security
             pane = args.pane.strip()
             if not _TARGET_RE.match(pane):
                 raise MuseTGError(
@@ -2578,7 +3583,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state.bump()  # invalidates any pending approval
             audit.record("set_pane", outcome="pane_set",
                          generation=state.generation, pane=pane)
-            store.save(state)
+            _save_preserving_bookkeeping(store, state)
             print(f"Pane set to {pane!r}. Pending approvals invalidated. "
                   "Tip: a session_id pins one pane; a label can be reused "
                   "by a recreated session.")
@@ -2597,6 +3602,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command in ("pause", "resume", "unpair"):
+            # Fresh copy: unpair must preserve the CURRENT card id
+            # as a pending clear, and no CLI save may clobber
+            # daemon bookkeeping recorded since main() loaded.
+            state = store.load()
             if args.command == "pause":
                 state.paused = True
             elif args.command == "resume":
@@ -2604,20 +3613,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise MuseTGError("not paired; nothing to resume")
                 state.paused = False
             else:
+                # Preserve the pinned card's ids as a pending
+                # clear (ids only): the daemon clears it on the
+                # next poll cycle or at startup, retrying with
+                # backoff, instead of the activity line staying
+                # pinned in the unpaired chat indefinitely.
+                if state.status_message_id is not None:
+                    card_chat = state.status_chat_id \
+                        if state.status_chat_id is not None \
+                        else state.chat_id
+                    if card_chat is not None:
+                        pair = (card_chat, state.status_message_id)
+                        if pair not in state.pending_status_clears:
+                            state.pending_status_clears.append(pair)
+                            del state.pending_status_clears[:-500]
                 state.owner_id = state.chat_id = None
                 state.status_message_id = None
+                state.status_chat_id = None
                 state.pairing_hash = None
                 state.paused = True
             state.bump()
             if args.command == "resume":
                 audit.record(args.command, outcome="resume_local",
                              generation=state.generation, pane=state.pane)
-                store.save(state)
+                _save_preserving_bookkeeping(store, state)
             else:  # pause/unpair: persist first, audit best-effort
                 if args.command == "unpair":
                     state.pairing_expires = 0.0
                     state.pairing_attempts = 0
-                store.save(state)
+                # Unpair intentionally drops the status ids (the
+                # card is a pending clear now): merge pending
+                # clears, do not resurrect the ids.
+                _save_preserving_bookkeeping(
+                    store, state,
+                    preserve_status_ids=args.command != "unpair")
                 audit.record_best_effort(
                     args.command, outcome=f"{args.command}_local",
                     generation=state.generation, pane=state.pane)
@@ -2657,7 +3686,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state = store.load()  # prompt/network may have taken minutes
             if state.bot_username is None:
                 state.bot_username = username
-                store.save(state)
+                _save_preserving_bookkeeping(store, state)
             bridge: Bridge = MockBridge() if args.mock_bridge else RexBridge(
                 args.rex_bin, args.server)
             print(f"muse-tg running for @{username} "
@@ -2675,7 +3704,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     state = store.load()
                     state.paused = True
                     state.bump()
-                    store.save(state)
+                    _save_preserving_bookkeeping(store, state)
                 except MuseTGError:
                     pass
                 print("\nmuse-tg stopped and paused; /resume or "

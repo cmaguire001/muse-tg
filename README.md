@@ -79,13 +79,39 @@ daemon.** No topics, no multi-agent queue, no service install.
    no buttons; type + approve manually instead.
 
 A pinned status card (created on pair or `/status`, edited in place)
-shows pane/pause state plus agent state (thinking since when / idle
-/ last result), watch state, and foreground, with
-Tail/Pause/Resume/Refresh buttons bound to the state generation they
-were rendered for — a tap from a card rendered before a
-pause/resume/unpair/pane change is stale and does nothing but
-refresh the card. `/status` also replies in chat with the same
-fields (the pinned card edits in place and is easy to miss).
+leads with one honest headline — waiting for your answer, working
+(output changed Xs ago), quiet (no output change for 90s+; thinking
+or stuck), agent busy (interrupt hint on screen), a waiting prompt
+on screen, a shell prompt with partial input (sends would append),
+idle only at a bare shell prompt or a genuine agent input box,
+approval pending, paused, or foreground unknown — with the
+evidence under it:
+foreground in plain words, one truncated last-activity line with
+its age (or "age unknown" after a restart/Keep waiting;
+memory-only, never persisted, audited before disclosure like
+`/capture`, and expired off the card about 5 minutes after the
+watch finishes — the expiry edit lands on the next poll/refresh
+cycle, and a failed edit (e.g. Telegram 429) is retried with
+backoff while the daemon runs and refreshed on restart, so the
+line can stay pinned longer if Telegram keeps refusing edits;
+unpair/pause and owner/pane changes — including local CLI
+pause/unpair/set-pane, noticed on the next poll cycle, and local
+unpair while the daemon was down, whose card ids are preserved
+(ids only) and cleared at startup — clear or refresh it, with
+failed clear edits likewise persisted and retried across restart
+and re-pair until an edit lands; `/kill` refreshes it before
+stopping, but a failed kill refresh is not a persisted clear —
+it relies on the startup refresh after restart, so the line
+can stay pinned while the daemon is down), and the last result.
+Pinning is best-effort and never blocks a status edit; a deleted
+pinned card (pin/edit not-found) is recreated. While a watch runs the card refreshes on state
+changes and at most every 30s for the ages. Tail/Pause/Resume/Refresh
+buttons are bound to the state generation they were rendered for — a
+tap from a card rendered before a pause/resume/unpair/pane change is
+stale and does nothing but refresh the card. `/status` also replies
+in chat with the same headline/evidence, then a Details section
+(paired/pane/paused/generation; the pinned card edits in place and
+is easy to miss).
 Unpair/kill stay typed commands, never one-tap buttons. `/capture`
 returns a summary card with a Raw tail toggle (screen, not
 scrollback) and is always labelled "last screen only — earlier
@@ -117,15 +143,19 @@ Then in Telegram, send `/start <code>` to your bot, then `/status`,
 `/capture`, and a harmless text like `echo hello` (approve it, then
 `/capture` again). First test against a scratch pane, not real work.
 
-State lives in `~/.muse-tg/` (`state.json`, `audit.jsonl`,
-`token.dpapi`, plus `watch.json` (no pane/message text) while a watch is live). The token blob is Windows DPAPI-encrypted for your
+State lives in `~/.muse-tg/` (`state.json` — pairing/pane/generation
+plus pinned-card and pending-clear chat/message ids, no pane text —
+`audit.jsonl`, `token.dpapi`, plus `watch.json` (no pane/message
+text) while a watch is live). The token blob is Windows DPAPI-encrypted for your
 Windows user; copying it elsewhere does not decrypt it. On
 non-Windows there is no token storage: `muse-tg run --token-prompt`
 keeps it in memory for that run only.
 
 Local controls, usable while the daemon runs in another terminal:
 `muse-tg pause`, `muse-tg unpair`, `muse-tg logout`. The daemon
-re-reads state on every update and again immediately before typing,
+re-reads state on every update, on each poll cycle (so local
+pause/unpair/set-pane clears or refreshes the pinned status card),
+and again immediately before typing,
 and only one daemon may run at a time.
 
 **What actually revokes the phone** (kill-switch truth): local
@@ -185,8 +215,26 @@ and leaves it paused.
   Typing, `/capture`, auto-reply result cards, and raw-tail reveals
   fail closed if the audit log is not writable (nothing typed /
   card suppressed, never sent unaudited). Internal foreground and
-  status captures disclose only derived labels (shell/agent/watch
-  state) and audit best-effort so `/status` still answers.
+  status captures disclose derived labels (shell/agent/watch state)
+  to the paired owner chat only, audited best-effort so `/status`
+  still answers. The one exception with pane text is the truncated
+  last-activity line from watch polls, shown in `/status` and
+  auto-edited into the pinned status card (state changes + at most
+  every 30s while a watch runs): that disclosure is audited
+  fail-closed when the line is included in a status render/reply
+  (hash-only `status_activity` record; if audit fails the line is
+  suppressed and the headline still answers; a coalesced
+  tick-flush or recreate of an already-audited card reuses the
+  coalesce-time audit instead of re-auditing), the line itself
+  is memory-only (never in
+  `watch.json`, state, or audit), it expires off the card about
+  5 minutes after the watch finishes (next poll/refresh cycle;
+  failed expiry/clear edits are retried with backoff while the
+  daemon runs, clear retries are persisted as chat/message ids
+  only and survive restart and re-pair, and a card whose edits
+  Telegram keeps refusing stays pinned until an edit lands), and
+  unpair/kill/pause and owner/pane changes clear or refresh the
+  card.
   `audit.jsonl` is still sensitive-ish local data: it holds pane
   labels and hashes of short texts.
 - **Token:** hidden prompt only, DPAPI blob at rest, never in argv /
@@ -207,10 +255,19 @@ and leaves it paused.
   design — Telegram cannot retarget typing.
 - No passive mirroring/streaming: the bot speaks on `/capture`,
   approval previews, the single auto-reply card after an approved
-  send, and a throttled restart notice. Classification is screen
-  heuristics (prompt = done, [y/n] = waiting, shell prompt at the
-  tail = shell foreground); ambiguous output times out / warns
-  honestly instead of claiming completion or assuming an agent.
+  send, and a throttled restart notice — plus the pinned status
+  card auto-edits itself while a watch runs (state changes, at most
+  every 30s for ages, to expire the last-activity line about
+  5 minutes after a watch finishes, and to retry failed
+  status edits with backoff).
+  Classification is screen heuristics (prompt = done, [y/n] =
+  waiting, shell prompt at the tail = shell foreground); ambiguous
+  output times out / warns honestly instead of claiming completion
+  or assuming an agent. Working-vs-quiet is a hash of the cleaned
+  screen: a spinner/clock line that redraws with text counts as
+  output changing (quiet may never fire), and output differing
+  only in stripped spinner/format characters can read as quiet
+  while streaming.
 - Capture is a screen, not scrollback. The watch transcript
   stitches 10s polls, so output that scrolls a full screen between
   polls is still lost — it is labelled as a gap, and `/capture` on
@@ -232,7 +289,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-149 offline tests: pairing window/attempts/expiry, owner-only silence,
+200 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -241,7 +298,8 @@ fail-closed), no-plaintext token store, token never in errors,
 approval/result/status cards, auto-reply watch, smarter summary,
 waiting-answer buttons, stale status-button generation binding,
 shell-foreground guard + override, watch persistence/restart
-reconciliation, status thinking/watch/foreground detail, capture
+reconciliation, status headline/working-vs-quiet/foreground
+detail, capture
 truncation labelling, transcript stitching, raw-tail paging.
 
 ## License
