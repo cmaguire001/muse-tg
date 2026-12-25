@@ -796,6 +796,35 @@ _AGENT_MARKER_RE = re.compile(
     _AGENT_BUSY_RE.pattern + "|" + _AGENT_INPUT_RE.pattern,
     re.IGNORECASE)
 _AGENT_CURSOR_RE = re.compile(r"^[❯›]\s*$")  # bare > is ambiguous
+# OpenCode idle TUI: its input box carries no "ask anything" hint,
+# so the generic input markers miss it and every prose send needed
+# the override tap (live 2026-12-24). Cleaned tail shape is a
+# model line directly above a footer line:
+#   Build · <model> OpenCode
+#   ~/dev/project   84.8K (42%) · 99.8% cache   ctrl+p commands
+# (box-drawing input frame is stripped by clean_pane_text). This
+# is the typing-safety gate, so neither line alone counts -- a
+# shell program printing "ctrl+p commands" or quoting a model
+# line proves nothing. Both lines, adjacent, footer LAST, with a
+# path and context/cache stats in the footer: a program would
+# have to reproduce the whole TUI tail, and if it then exits the
+# shell prompt below still wins (checked first). Anything looser
+# (wrapped footer, extra line between, missing stats) stays
+# unknown and fails closed to the override tap.
+_OPENCODE_MODEL_RE = re.compile(r"^[\w][\w-]*\s+·\s+.+\sOpenCode$")
+_OPENCODE_FOOTER_RE = re.compile(
+    r"^(?:~[\w.\-/]*|/[\w.\-/]+|[A-Za-z]:\\[^\s]+)\s+.*"
+    r"(?:\d+(?:\.\d+)?[KM]?\s*\(\d+%\)|\d+(?:\.\d+)?%\s+cache)"
+    r".*\bctrl\+p commands$")
+
+
+def _opencode_idle_input(lines: list[str]) -> bool:
+    """True only for the combined OpenCode idle tail (see above):
+    footer as the last non-empty line, model line immediately
+    above it. ``lines`` are stripped non-empty cleaned lines."""
+    return (len(lines) >= 2
+            and _OPENCODE_FOOTER_RE.match(lines[-1]) is not None
+            and _OPENCODE_MODEL_RE.match(lines[-2]) is not None)
 
 
 def classify_foreground(cleaned: str) -> ForegroundInfo:
@@ -805,7 +834,8 @@ def classify_foreground(cleaned: str) -> ForegroundInfo:
     ``PS C:\\>`` quoted mid-screen in agent output is history, not
     the destination (negative control). A prompt with partially
     typed input is still a shell. Agent requires strong input-box
-    evidence (cursor, waiting prompt at the tail, interrupt hint);
+    evidence (cursor, waiting prompt at the tail, interrupt hint,
+    or the combined OpenCode idle model-line + footer tail);
     agent-related output alone is unknown. Anything else is
     honestly unknown -- callers must fail closed to a warning,
     never assume agent.
@@ -831,7 +861,8 @@ def classify_foreground(cleaned: str) -> ForegroundInfo:
         return ForegroundInfo("agent", "agent UI", "waiting")
     if _AGENT_BUSY_RE.search(tail):
         return ForegroundInfo("agent", "agent UI", "busy")
-    if _AGENT_CURSOR_RE.match(last) or _AGENT_INPUT_RE.search(tail):
+    if _AGENT_CURSOR_RE.match(last) or _AGENT_INPUT_RE.search(tail) \
+            or _opencode_idle_input(lines):
         return ForegroundInfo("agent", "agent UI", "input")
     return ForegroundInfo("unknown", "unknown")
 

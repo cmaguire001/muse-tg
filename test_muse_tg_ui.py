@@ -619,6 +619,76 @@ class ForegroundTest(unittest.TestCase):
             self.assertEqual((info.kind, info.detail),
                              (kind, detail), screen)
 
+    def test_opencode_idle_tui_is_agent_input(self):
+        # Live 2026-12-24: OpenCode idle in the foreground read as
+        # "unknown" (no ask-anything hint in its input box), so
+        # every prose send needed the override tap. The combined
+        # model-line + footer tail is the strong evidence.
+        from muse_tg_ui import classify_foreground
+        raw = ("Yes -- this session is running the model.\n"
+               "  ┃\n"
+               "  ┃\n"
+               "  ┃  Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+               "  ╹" + "▀" * 40 + "\n"
+               "  ~/dev/opencode-scratch            84.8K (42%) · "
+               "99.8% cache  ctrl+p commands\n")
+        info = classify_foreground(clean_pane_text(raw))
+        self.assertEqual((info.kind, info.label, info.detail),
+                         ("agent", "agent UI", "input"))
+        # Different path / agent / model / numbers: no hardcoding
+        # of one machine's footer.
+        for screen in [
+                ("answer\n"
+                 "Plan · Some Model 2.0 OpenCode\n"
+                 "/home/user/project  12.3K (5%) · 80% cache  "
+                 "ctrl+p commands"),
+                ("answer\n"
+                 "Build · Other Model OpenCode\n"
+                 "C:\\dev\\project  1.2M (3%)  ctrl+p commands")]:
+            info = classify_foreground(screen)
+            self.assertEqual((info.kind, info.detail),
+                             ("agent", "input"), screen)
+
+    def test_opencode_single_phrase_is_unknown(self):
+        # Negative controls: neither line alone, a footer without
+        # stats, or the pair not at the tail proves an agent.
+        from muse_tg_ui import classify_foreground
+        model = "Build · DeepSeek V4.1 Flash 1214 Free OpenCode"
+        footer = ("~/dev/opencode-scratch  84.8K (42%) · "
+                  "99.8% cache  ctrl+p commands")
+        for screen in [
+                footer,                      # footer alone
+                model,                       # model line alone
+                "ctrl+p commands",           # phrase alone
+                "output\nctrl+p commands",   # phrase at tail
+                # Footer without context/cache stats:
+                model + "\n~/dev/opencode-scratch  ctrl+p commands",
+                # Pair mid-screen, plain output after it:
+                model + "\n" + footer + "\nmore output",
+                # Extra line between model line and footer:
+                model + "\nsome status line\n" + footer,
+                # Footer above model line (wrong order):
+                footer + "\n" + model]:
+            self.assertEqual(classify_foreground(screen).kind,
+                             "unknown", screen)
+
+    def test_opencode_tail_shell_and_busy_precedence(self):
+        # A shell program printing the whole TUI tail and exiting
+        # leaves a shell prompt last: shell still wins. A busy
+        # marker with the footer present still means busy, never
+        # idle-ready.
+        from muse_tg_ui import classify_foreground
+        pair = ("Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+                "~/dev/opencode-scratch  84.8K (42%) · 99.8% cache  "
+                "ctrl+p commands")
+        info = classify_foreground(pair + "\nPS C:\\scratch> ")
+        self.assertEqual((info.kind, info.label),
+                         ("shell", "PowerShell"))
+        info = classify_foreground(
+            "working\nesc to interrupt\n" + pair)
+        self.assertEqual((info.kind, info.detail),
+                         ("agent", "busy"))
+
     def test_shell_command_shape_prose_does_not_match(self):
         from muse_tg_ui import looks_like_shell_command
         for text in ["opencode.cmd run \"review\"", "git status",

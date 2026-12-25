@@ -269,7 +269,9 @@ and leaves it paused.
   5 minutes after a watch finishes, and to retry failed
   status edits with backoff).
   Classification is screen heuristics (prompt = done, [y/n] =
-  waiting, shell prompt at the tail = shell foreground); ambiguous
+  waiting, shell prompt at the tail = shell foreground, OpenCode
+  idle model-line + footer tail = agent foreground -- neither
+  line alone counts); ambiguous
   output times out / warns honestly instead of claiming completion
   or assuming an agent. Working-vs-quiet is a hash of the cleaned
   screen: a spinner/clock line that redraws with text counts as
@@ -297,7 +299,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-222 offline tests: pairing window/attempts/expiry, owner-only silence,
+225 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -305,7 +307,9 @@ corrupt-state fail-closed, hash-only audit (incl. auto-reply
 fail-closed), no-plaintext token store, token never in errors,
 approval/result/status cards, auto-reply watch, smarter summary,
 waiting-answer buttons, stale status-button generation binding,
-shell-foreground guard + override, watch persistence/restart
+shell-foreground guard + override (incl. OpenCode idle-TUI
+combined marker and its single-phrase negative controls),
+watch persistence/restart
 reconciliation, dropped-owner-message restart ping (stranger/empty
 queue silence, peek failure, 100-update cap), status headline/working-vs-quiet/foreground
 detail, capture
