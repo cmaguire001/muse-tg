@@ -656,6 +656,130 @@ class AutoReplyTest(unittest.TestCase):
             h.daemon._poll_auto_reply()
         self.assertIn("Done", h.telegram.last_text)
 
+    # -- speed slice: 5s poll + fast Done on the idle pair -------
+
+    _PAIR = ("Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+             "~/dev/opencode-scratch  84.8K (42%) · 99.8% cache"
+             "  ctrl+p commands")
+    _BUSY = ("Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+             "esc interrupt  85.2K (43%) · 99.6% cache"
+             "  ctrl+p commands\n"
+             "~/dev/opencode-scratch  116.1K (58%) · 89% cache"
+             "  ctrl+p commands")
+
+    def _approve_idle(self, h):
+        h.bridge.screen = "previous answer\n" + self._PAIR
+        h.msg("what is the weather")
+        h.approve()
+        self.assertIsNotNone(h.daemon._auto_reply)
+        return h
+
+    def _poll(self, h, screen):
+        h.bridge.screen = screen
+        h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+        h.daemon._poll_auto_reply()
+
+    def test_fast_done_fires_first_idle_poll(self):
+        h = self._approve_idle(Harness())
+        self._poll(h, "thinking\n" + self._BUSY)
+        self.assertNotIn("Done", h.telegram.last_text)
+        # Finish caught on the next poll: pair + changed + age
+        # gate met fires at stable=1, no second identical screen.
+        self._poll(h, "sunny tomorrow\n" + self._PAIR)
+        self.assertIn("Done", h.telegram.last_text)
+        self.assertIsNone(h.daemon._auto_reply)
+
+    def test_fast_done_unchanged_pair_never_fires(self):
+        h = self._approve_idle(Harness())
+        for _ in range(4):  # pair present, identical to baseline
+            self._poll(h, "previous answer\n" + self._PAIR)
+        self.assertNotIn("Done", h.telegram.last_text)
+        self.assertIsNotNone(h.daemon._auto_reply)
+
+    def test_fast_done_send_race_age_gate(self):
+        # Prompt echo changes the screen while the idle pair is
+        # still adjacent, before the agent reacts: first poll
+        # must not fire. A genuinely fast answer on the same
+        # screen still fires via two-stable on the next poll.
+        h = self._approve_idle(Harness())
+        echo = "previous answer\nwhat is the weather\n" + self._PAIR
+        self._poll(h, echo)
+        self.assertNotIn("Done", h.telegram.last_text)
+        self._poll(h, echo)
+        self.assertIn("Done", h.telegram.last_text)
+
+    def test_fast_done_busy_marker_vetoes(self):
+        h = self._approve_idle(Harness())
+        self._poll(h, "thinking\n" + self._BUSY)
+        # Pair adjacent but a busy marker is in the tail: no
+        # fast fire (and classify_pane reads working).
+        self._poll(h, "esc interrupt\nsunny\n" + self._PAIR)
+        self.assertNotIn("Done", h.telegram.last_text)
+        self._poll(h, "sunny tomorrow\n" + self._PAIR)
+        self.assertIn("Done", h.telegram.last_text)
+
+    def test_non_pair_done_still_needs_two_stable(self):
+        # Shell-prompt return and single-phrase idle keep the
+        # two-stable rule even well past the fast-path age gate.
+        for screen in ["review done\nPS C:\\scratch> ",
+                       "sunny tomorrow\nctrl+p commands"]:
+            h = self._approve(Harness())
+            h.bridge.screen = screen
+            h.clock[0] += 30
+            h.daemon._poll_auto_reply()
+            self.assertNotIn("Done", h.telegram.last_text, screen)
+            h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+            h.daemon._poll_auto_reply()
+            self.assertIn("Done", h.telegram.last_text, screen)
+
+    def test_fast_done_not_on_resumed_first_observation(self):
+        # First screen after a restart/Keep-waiting resume may
+        # predate the downtime: it keeps the stability rule.
+        # The next identical poll fires as before.
+        h = self._approve_idle(Harness())
+        self._poll(h, "thinking\n" + self._BUSY)
+        watch = h.daemon._auto_reply
+        watch.first_observation_pending = True
+        watch.stable, watch.last_hash = 0, ""
+        self._poll(h, "sunny tomorrow\n" + self._PAIR)
+        self.assertNotIn("Done", h.telegram.last_text)
+        self._poll(h, "sunny tomorrow\n" + self._PAIR)
+        self.assertIn("Done", h.telegram.last_text)
+        # Rebaseline (baseline capture failed at send): first
+        # pair screen is adopted as baseline, never fired on.
+        h2 = self._approve_idle(Harness())
+        h2.daemon._auto_reply.needs_rebaseline = True
+        self._poll(h2, "sunny tomorrow\n" + self._PAIR)
+        self.assertNotIn("Done", h2.telegram.last_text)
+        self.assertIsNotNone(h2.daemon._auto_reply)
+
+    def test_poll_interval_and_slow_capture_scheduling(self):
+        self.assertEqual(muse_tg.AUTO_REPLY_POLL_SECONDS, 5.0)
+        h = self._approve(Harness())
+        captures = []
+        def slow_capture(pane):
+            captures.append(pane)
+            h.clock[0] += 7  # capture overruns the 5s interval
+            return "working\ncompiling"
+        h.bridge.capture = slow_capture
+        h.clock[0] += muse_tg.AUTO_REPLY_POLL_SECONDS
+        poll_start = h.clock[0]
+        h.daemon._poll_auto_reply()
+        watch = h.daemon._auto_reply
+        # Next poll is 1s after capture end, not already overdue:
+        # an immediate second call captures nothing (no busy-loop,
+        # no backlog), and the long-poll wakes at the due time.
+        self.assertEqual(watch.next_poll, poll_start + 7 + 1)
+        h.daemon._poll_auto_reply()
+        self.assertEqual(len(captures), 1)
+        self.assertEqual(h.daemon._effective_poll_timeout(30), 1)
+        h.clock[0] += 1
+        h.daemon._poll_auto_reply()
+        self.assertEqual(len(captures), 2)
+        # Idle daemon keeps the caller's long-poll.
+        h.daemon._auto_reply = None
+        self.assertEqual(h.daemon._effective_poll_timeout(30), 30)
+
 
 class WaitingAnswerTest(unittest.TestCase):
     def _waiting(self, screen="Overwrite file? [y/n]\n"):
@@ -1168,7 +1292,8 @@ class StatusIndicatorTest(unittest.TestCase):
         text = self.status_reply(h)
         self.assertIn("🟡 Working — output changed 1m 29s ago",
                       text)
-        self.assertIn("elapsed 1m 39s", text)
+        self.assertIn("elapsed " + format_duration(
+            muse_tg.AUTO_REPLY_POLL_SECONDS + 89), text)
         self.assertIn("Last activity (1m 29s ago): "
                       "compiling module foo", text)
         # Display label only: safety kind is still unknown.
@@ -1187,7 +1312,9 @@ class StatusIndicatorTest(unittest.TestCase):
         h.clock[0] += 20
         self.assertIn("waiting for first output",
                       self.status_reply(h))
-        self.poll(h, "PS C:\\scratch> ", advance=65)
+        # Land at 95s elapsed whatever the poll interval is.
+        self.poll(h, "PS C:\\scratch> ",
+                  advance=75 - muse_tg.AUTO_REPLY_POLL_SECONDS)
         text = self.status_reply(h)
         self.assertIn("🟠 Quiet — no output yet for 1m 35s", text)
         self.assertIsNotNone(h.daemon._auto_reply)  # did not fire

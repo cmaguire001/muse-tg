@@ -48,8 +48,11 @@ daemon.** No topics, no multi-agent queue, no service install.
    (5 min), pause, unpair, kill, pane change, or daemon restart all
    discard the pending approval.
 4. Auto-reply: after an approved send the daemon watches the pane
-   (capture poll every 10s, screen must change from the pre-send
-   baseline and be stable twice) and pushes ONE result card
+   (capture poll every 5s, screen must change from the pre-send
+   baseline and be stable twice -- except the strong OpenCode
+   idle model-line + footer pair, which fires Done on the first
+   poll that sees it once the watch is 10s old, with no busy or
+   waiting marker in the tail) and pushes ONE result card
    unprompted — done (shell prompt returned), waiting ([y/n]/menu),
    error, or still-working after 10 minutes (Keep waiting resumes).
    Pause/kill/unpair/a new message cancels the watch. The watch is
@@ -279,7 +282,7 @@ and leaves it paused.
   only in stripped spinner/format characters can read as quiet
   while streaming.
 - Capture is a screen, not scrollback. The watch transcript
-  stitches 10s polls, so output that scrolls a full screen between
+  stitches 5s polls, so output that scrolls a full screen between
   polls is still lost — it is labelled as a gap, and `/capture` on
   a full screen is labelled last-screen-only.
 - DPAPI storage and the real Rex/Telegram path need a first live run
@@ -299,13 +302,15 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-225 offline tests: pairing window/attempts/expiry, owner-only silence,
+235 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
 corrupt-state fail-closed, hash-only audit (incl. auto-reply
 fail-closed), no-plaintext token store, token never in errors,
-approval/result/status cards, auto-reply watch, smarter summary,
+approval/result/status cards, auto-reply watch (5s poll, fast
+Done on the OpenCode idle pair with send-race/busy/resume gates,
+slow-capture scheduling), smarter summary,
 waiting-answer buttons, stale status-button generation binding,
 shell-foreground guard + override (incl. OpenCode idle-TUI
 combined marker and its single-phrase negative controls),

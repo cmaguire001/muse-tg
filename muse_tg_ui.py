@@ -787,7 +787,10 @@ _SHELL_PROMPT_RES = (
 # proves nothing about what receives typed text: a running shell
 # program printing those words would otherwise classify as agent.
 _AGENT_BUSY_RE = re.compile(
-    r"(esc to interrupt|ctrl\+c to (interrupt|stop|cancel))",
+    # OpenCode's busy line reads "esc interrupt" (no "to", live
+    # 2026-12-24, between the model line and the footer); other
+    # TUIs spell it "esc to interrupt". Both mean work in flight.
+    r"(esc (?:to )?interrupt|ctrl\+c to (interrupt|stop|cancel))",
     re.IGNORECASE)
 _AGENT_INPUT_RE = re.compile(
     r"(ask anything|type a message|message opencode|"
@@ -1030,6 +1033,31 @@ def classify_pane(cleaned: str) -> str:
     if _ERROR_RE.search(tail):
         return "error"
     return "working"
+
+
+def opencode_idle_done(cleaned: str) -> bool:
+    """Strong-evidence OpenCode idle for the watch fast path.
+
+    True only for the exact combined tail classify_foreground
+    trusts for typing (model line directly above the stats
+    footer, footer last) with no busy or waiting marker in the
+    tail. Deliberately stricter than classify_pane's single-
+    phrase idle rule: the daemon uses this to fire Done on the
+    first poll that sees it instead of requiring the screen to
+    be stable across two polls, so a lone "ctrl+p commands", a
+    busy "esc interrupt" line breaking the pair, or a waiting
+    menu above the pair must all stay on the slow path. The
+    daemon still owns the changed-from-baseline, watch-age, and
+    first-observation gates; this is screen evidence only."""
+    lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
+    if not _opencode_idle_input(lines):
+        return False
+    tail = "\n".join(lines[-12:])
+    if _AGENT_BUSY_RE.search(tail):
+        return False
+    if detect_waiting_choices(cleaned) or _WAITING_RE.search(tail):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

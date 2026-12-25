@@ -517,6 +517,42 @@ class ClassifyPaneTest(unittest.TestCase):
             classify_pane("esc to interrupt\nAsk anything"),
             "working")
 
+    def test_opencode_busy_esc_interrupt_is_working(self):
+        # Live 2026-12-24 busy shape: progress line reads
+        # "esc interrupt" (no "to") between the model line and
+        # the footer. It must read working/busy, never idle --
+        # the single-phrase idle rule would otherwise call this
+        # screen done once it stopped changing.
+        from muse_tg_ui import (classify_foreground, classify_pane,
+                                opencode_idle_done)
+        screen = ("Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+                  "esc interrupt           85.2K (43%) · 99.6% cache"
+                  "  ctrl+p commands\n"
+                  "~/dev/opencode-scratch             116.1K (58%)"
+                  " · 89% cache  ctrl+p commands")
+        self.assertEqual(classify_pane(screen), "working")
+        info = classify_foreground(screen)
+        self.assertEqual((info.kind, info.detail), ("agent", "busy"))
+        self.assertFalse(opencode_idle_done(screen))
+
+    def test_opencode_idle_done_strong_pair_only(self):
+        # Fast-Done screen evidence: exact adjacent pair, no busy
+        # or waiting marker. Anything looser stays slow-path.
+        from muse_tg_ui import opencode_idle_done
+        pair = ("Build · DeepSeek V4.1 Flash 1214 Free OpenCode\n"
+                "~/dev/opencode-scratch  84.8K (42%) · 99.8% cache"
+                "  ctrl+p commands")
+        self.assertTrue(opencode_idle_done("answer\n" + pair))
+        for screen in [
+                "answer\nctrl+p commands",       # phrase alone
+                "esc interrupt\n" + pair,        # busy veto
+                "esc to interrupt\n" + pair,     # busy veto
+                "Fix? [y/n]\n" + pair,           # waiting veto
+                pair + "\nmore output",          # pair not at tail
+                # Extra line between model line and footer:
+                pair.replace("\n~/dev", "\nstatus\n~/dev")]:
+            self.assertFalse(opencode_idle_done(screen), screen)
+
 
 class WaitingChoiceTest(unittest.TestCase):
     def test_yn_variants(self):
@@ -730,6 +766,25 @@ class StitchTest(unittest.TestCase):
         lines, gap = stitch_lines(["a", "b"], ["a", "b"])
         self.assertEqual(lines, ["a", "b"])
         self.assertFalse(gap)
+
+    def test_frequent_polls_changing_footer_no_gap(self):
+        # 5s watch polls: output advances a few lines per poll
+        # and the footer stats change every capture. Stitching
+        # must keep every output line with no gap marker (caps
+        # and truncation labelling are the daemon's, unchanged).
+        from muse_tg_ui import stitch_lines
+        transcript, gap = [], False
+        for poll in range(6):
+            screen = [f"output {i}"
+                      for i in range(poll * 3, poll * 3 + 10)]
+            screen.append(
+                f"~/dev/project  {80 + poll}.0K (40%) · 90% cache"
+                "  ctrl+p commands")
+            transcript, this_gap = stitch_lines(transcript, screen)
+            gap = gap or this_gap
+        self.assertFalse(gap)
+        for i in range(25):
+            self.assertIn(f"output {i}", transcript)
 
 
 class ResultPagingTest(unittest.TestCase):

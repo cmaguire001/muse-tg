@@ -78,9 +78,18 @@ MAX_SEND_CHARS = 1500              # preview must show the exact text
 MAX_CAPTURE_CHARS = 3000           # Telegram message limit is 4096
 CAPTURE_COOLDOWN_SECONDS = 5.0
 REFUSED_AUDIT_MIN_INTERVAL = 60.0  # stranger spam must not fill the disk
-AUTO_REPLY_POLL_SECONDS = 10.0     # capture poll while watching a send
+AUTO_REPLY_POLL_SECONDS = 5.0      # capture poll while watching a send
 AUTO_REPLY_TIMEOUT_SECONDS = 600.0  # then one honest still-working card
 AUTO_REPLY_STABLE_POLLS = 2        # same screen twice before firing
+# Fast Done: the strong OpenCode idle pair (ui.opencode_idle_done)
+# fires on the first poll that sees it, no second stable screen --
+# but only once the watch is this old. The first poll after a send
+# can catch the prompt echo with the idle pair still adjacent
+# before the agent reacts; by 10s the normal two-stable rule
+# would fire anyway, so the age gate costs genuinely fast answers
+# nothing and the gain lands where it matters (a long run whose
+# finish is caught on the first idle poll instead of the second).
+AUTO_REPLY_FAST_DONE_MIN_SECONDS = 10.0
 FOREGROUND_CAPTURE_MIN_INTERVAL = 5.0  # status refresh capture throttle
 TRANSCRIPT_MAX_LINES = 400         # stitched watch transcript cap
 TRANSCRIPT_MAX_CHARS = 30000
@@ -2685,12 +2694,20 @@ class Daemon:
                 self._show_status(state, force=True)
             return
         watch.next_poll = now + AUTO_REPLY_POLL_SECONDS
+        first_observation = watch.first_observation_pending
         try:
             screen = self.bridge.capture(watch.pane)
         except Exception:
+            # A capture that overruns the poll interval must not
+            # make the next poll due immediately (busy-looping SSH
+            # captures); keep at least 1s between capture end and
+            # the next poll. Single-threaded loop: no overlap.
+            watch.next_poll = max(watch.next_poll,
+                                  self.clock() + 1.0)
             if now >= watch.deadline:
                 self._fire_auto_reply(state, watch, "timeout", "")
             return  # transient bridge failure: retry next poll
+        watch.next_poll = max(watch.next_poll, self.clock() + 1.0)
         cleaned = ui.clean_pane_text(sanitize_pane(screen))
         self._record_pane_evidence(watch.pane, cleaned, now)
         digest = _sha256(cleaned)
@@ -2767,7 +2784,25 @@ class Daemon:
         if not watch.changed:
             self._refresh_status_if_state_changed(state)
             return  # pre-existing prompt/error must not fire
-        if outcome == "working" or watch.stable < AUTO_REPLY_STABLE_POLLS:
+        # Fast Done (speed slice): strong OpenCode idle pair fires
+        # on first sight, skipping the second stable poll. Gates,
+        # each closing a false-Done shape: screen actually differs
+        # from the pre-send baseline (not just changed earlier and
+        # reverted); watch old enough that the prompt-echo race is
+        # past; not the first observation of a resumed/kept watch
+        # (that screen may predate the restart -- it keeps today's
+        # stability rule, so resume behaviour is unchanged); and
+        # ui.opencode_idle_done's own busy/waiting vetoes. Every
+        # other outcome/shape keeps two-stable.
+        required_stable = AUTO_REPLY_STABLE_POLLS
+        if (outcome == "done"
+                and digest != watch.baseline_hash
+                and not first_observation
+                and now - watch.started
+                >= AUTO_REPLY_FAST_DONE_MIN_SECONDS
+                and ui.opencode_idle_done(cleaned)):
+            required_stable = 1
+        if outcome == "working" or watch.stable < required_stable:
             self._refresh_status_if_state_changed(state)
             return
         self._fire_auto_reply(state, watch, outcome, screen)
@@ -3509,6 +3544,27 @@ class Daemon:
 
     # -- poll loop ---------------------------------------------------------
 
+    def _effective_poll_timeout(self, poll_timeout: int) -> int:
+        """Long-poll seconds for this loop iteration.
+
+        While watching, wake when the next watch poll is due
+        (capped at 5s, floored at 1s) instead of always sleeping
+        a full 5s long-poll and stacking capture time on top --
+        that made the real watch cadence poll-interval + capture
+        + long-poll. An overdue poll still waits 1s, so a capture
+        that overran its interval cannot busy-loop the loop.
+        Status retries keep the 5s cap; idle keeps poll_timeout.
+        Updates arriving mid-long-poll return immediately either
+        way, so this only bounds watch/status latency."""
+        if self._auto_reply is not None:
+            remaining = self._auto_reply.next_poll - self.clock()
+            whole = int(remaining)
+            ceil = whole + (1 if remaining > whole else 0)
+            return max(1, min(poll_timeout, 5, ceil))
+        if self._status_clear_retries or self._status_refresh_retry_at:
+            return min(poll_timeout, 5)
+        return poll_timeout
+
     def run_forever(self, poll_timeout: int = 30) -> int:
         lock = FileLock(self.store.home / "daemon.lock")
         try:
@@ -3531,11 +3587,7 @@ class Daemon:
                     # Shorten long-poll while auto-reply watching
                     # (or a status clear/refresh retry is pending)
                     # so cards/retries are not delayed by a 30s poll.
-                    effective = (min(poll_timeout, 5)
-                                 if self._auto_reply is not None
-                                 or self._status_clear_retries
-                                 or self._status_refresh_retry_at
-                                 else poll_timeout)
+                    effective = self._effective_poll_timeout(poll_timeout)
                     updates = self.telegram.get_updates(self.offset, effective)
                     backoff = 1.0
                 except TelegramError as exc:
