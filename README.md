@@ -4,9 +4,10 @@
 
 > **Alpha, niche by design.** Personal/portfolio software for Windows
 > Rex Server users, not a supported product. Token storage is
-> Windows-only (DPAPI); the home-PC daemon path still needs its first
-> live dogfood run (see Honest limits) — install from a checkout, not
-> PyPI, and test on a scratch pane first.
+> Windows-only (DPAPI). Dogfooded live on the author's Windows PC
+> (DPAPI login, pairing, approved sends, waiting-answer buttons,
+> pause/resume, daemon restart) — still alpha: install from a
+> checkout, not PyPI, and test on a scratch pane first.
 
 ```
 Telegram on your phone
@@ -152,6 +153,12 @@ muse-tg run         # foreground daemon; Ctrl+C stops
 Then in Telegram, send `/start <code>` to your bot, then `/status`,
 `/capture`, and a harmless text like `echo hello` (approve it, then
 `/capture` again). First test against a scratch pane, not real work.
+Two friction notes from dogfooding: hand-typing the 12-character
+pairing code on a phone is error-prone — Telegram Web on the PC lets
+you copy-paste the whole `/start <code>` line — and `echo ...` into
+a shell prompt deliberately needs the second **Send anyway** tap,
+because `echo` is not on the shell-command allowlist (prose like
+"echo the finding back" must not type into a shell on one tap).
 
 State lives in `~/.muse-tg/` (`state.json` — pairing/pane/generation
 plus pinned-card and pending-clear chat/message ids, no pane text —
@@ -285,9 +292,15 @@ and leaves it paused.
   stitches 5s polls, so output that scrolls a full screen between
   polls is still lost — it is labelled as a gap, and `/capture` on
   a full screen is labelled last-screen-only.
-- DPAPI storage and the real Rex/Telegram path need a first live run
-  on the Windows PC; the test suite is fully offline (fake Telegram,
-  fake bridge, fake clock).
+- Live-proven on the author's PC (Dec 2026): DPAPI login/doctor,
+  pairing, `/status` + `/capture`, approved send with the
+  prose-to-shell override, waiting-answer buttons, local
+  pause/resume, second-daemon lock refusal, daemon stop/restart.
+  Not exercised live in that run: unpair/logout (covered by the
+  offline suite; exercising them live forces a re-pair/re-login).
+  The test suite itself is fully offline (fake Telegram, fake
+  bridge, fake clock), and one author-PC dogfood is not broad
+  hardware/Windows-version coverage.
 - The PC clock must be roughly correct: messages older than 5 minutes
   are ignored as stale, so a badly skewed clock makes the bot silent.
 - `MUSE_TG_HOME` and proxy environment variables are trusted-local
@@ -302,7 +315,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-235 offline tests: pairing window/attempts/expiry, owner-only silence,
+237 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -318,7 +331,10 @@ watch persistence/restart
 reconciliation, dropped-owner-message restart ping (stranger/empty
 queue silence, peek failure, 100-update cap), status headline/working-vs-quiet/foreground
 detail, capture
-truncation labelling, transcript stitching, raw/full-output paging.
+truncation labelling, transcript stitching, raw/full-output paging,
+DPAPI blob exact-byte storage with read-back verification before
+replace (a Windows text-mode write once corrupted blobs containing
+a newline byte; login now proves the stored blob decrypts).
 
 ## License
 

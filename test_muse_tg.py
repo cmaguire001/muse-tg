@@ -357,6 +357,46 @@ class StorageTest(unittest.TestCase):
             with self.assertRaises(MuseTGError):
                 store.save("not-a-token")
 
+    def test_token_store_blob_bytes_exact_including_lf(self):
+        # Windows text-mode os.open translates LF to CRLF and corrupts
+        # a DPAPI blob containing 0x0A bytes (dogfood 2026-12-29).
+        # The stored file must be byte-identical to the blob.
+        class LfProtector:
+            def protect(self, data):
+                return b"\n\r\nENC\n" + data[::-1] + b"\n"
+            def unprotect(self, data):
+                return data[7:-1][::-1]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TokenStore(Path(tmp), protector=LfProtector())
+            token = "123456789:" + "A" * 35
+            store.save(token)
+            self.assertEqual(
+                store.path.read_bytes(),
+                b"\n\r\nENC\n" + token.encode()[::-1] + b"\n")
+            self.assertEqual(store.load(), token)
+
+    def test_token_store_verify_failure_stores_nothing(self):
+        # Dogfood 2026-12-29: login stored a DPAPI blob no decrypt
+        # could open, and the failure only surfaced at doctor. Save
+        # must verify the roundtrip and refuse to store a bad blob.
+        class CorruptProtector:
+            def protect(self, data):
+                return b"ENC:garbage"
+            def unprotect(self, data):
+                return b"wrong"
+        class RaisingProtector:
+            def protect(self, data):
+                return b"ENC:garbage"
+            def unprotect(self, data):
+                raise MuseTGError("CryptUnprotectData failed")
+        token = "123456789:" + "A" * 35
+        for protector in (CorruptProtector(), RaisingProtector()):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = TokenStore(Path(tmp), protector=protector)
+                with self.assertRaises(MuseTGError):
+                    store.save(token)
+                self.assertFalse(store.path.exists())
+
     def test_telegram_error_never_leaks_token(self):
         token = "123456789:" + "B" * 35
         def opener(request, timeout=None):

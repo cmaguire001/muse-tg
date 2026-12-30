@@ -101,6 +101,12 @@ ACTIVITY_MAX_CHARS = 120           # last-activity line truncation
 STATUS_RETRY_INITIAL_SECONDS = 10.0  # failed status edit/clear retry
 STATUS_RETRY_MAX_SECONDS = 60.0      # retry backoff cap
 
+# Windows os.open defaults to text mode: writing a DPAPI blob then
+# translates every 0x0A byte to CRLF and corrupts it (dogfood
+# 2026-12-29: stored blob grew by exactly its LF count and no
+# decrypt could open it). Every os.open write here is bytes.
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -325,7 +331,7 @@ class FileLock:
 
     def acquire(self) -> "FileLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | _O_BINARY, 0o600)
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -413,7 +419,7 @@ class StateStore:
             tmp = self.path.with_name(
                 f"state.json.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             data = json.dumps(state.to_dict(), indent=2, sort_keys=True) + "\n"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
             try:
                 os.write(fd, data.encode("utf-8"))
                 os.fsync(fd)
@@ -459,7 +465,7 @@ class AuditLog:
             entry["message_id"] = message_id
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BINARY, 0o600)
             try:
                 os.write(fd, (json.dumps(entry, sort_keys=True) + "\n").encode())
                 os.fsync(fd)
@@ -526,8 +532,8 @@ class WindowsDPAPI:
             _fields_ = [("cbData", wintypes.DWORD),
                         ("pbData", ctypes.POINTER(ctypes.c_char))]
         self._blob = DataBlob
-        self._crypt32 = ctypes.windll.crypt32
-        self._kernel32 = ctypes.windll.kernel32
+        self._crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         for name in ("CryptProtectData", "CryptUnprotectData"):
             func = getattr(self._crypt32, name)
             func.restype = wintypes.BOOL
@@ -542,23 +548,32 @@ class WindowsDPAPI:
         if not data:
             raise MuseTGError("empty token blob; run `muse-tg login` again")
         ctypes = self._ctypes
+        # Keep every buffer alive in a named local for the whole call:
+        # a temporary buffer behind a cast is a use-after-free risk, and
+        # a corrupted protect produces a blob no decrypt can open.
+        in_buf = ctypes.create_string_buffer(data, len(data))
         in_blob = self._blob(len(data),
-                             ctypes.cast(ctypes.create_string_buffer(data, len(data)),
+                             ctypes.cast(in_buf,
                                          ctypes.POINTER(ctypes.c_char)))
         entropy_buf = ctypes.create_string_buffer(self._ENTROPY, len(self._ENTROPY))
         entropy = self._blob(len(self._ENTROPY),
                              ctypes.cast(entropy_buf, ctypes.POINTER(ctypes.c_char)))
+        desc_buf = ctypes.create_unicode_buffer("muse-tg bot token")
         out_blob = self._blob()
         func = getattr(self._crypt32, func_name)
         if func_name == "CryptProtectData":
-            ok = func(ctypes.byref(in_blob), ctypes.c_wchar_p("muse-tg bot token"),
+            ok = func(ctypes.byref(in_blob),
+                      ctypes.c_wchar_p(ctypes.addressof(desc_buf)),
                       ctypes.byref(entropy), None, None,
                       self._UI_FORBIDDEN, ctypes.byref(out_blob))
         else:
             ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy),
                       None, None, self._UI_FORBIDDEN, ctypes.byref(out_blob))
         if not ok:
-            raise MuseTGError(f"{func_name} failed; token not stored/read")
+            err = ctypes.get_last_error()
+            raise MuseTGError(
+                f"{func_name} failed (Windows error {err}); "
+                "token not stored/read")
         try:
             return ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
@@ -588,16 +603,48 @@ class TokenStore:
     def save(self, token: str) -> None:
         if not _TOKEN_RE.match(token or ""):
             raise MuseTGError("that does not look like a BotFather token; not stored")
-        blob = self._get_protector().protect(token.encode("utf-8"))
+        protector = self._get_protector()
+        blob = protector.protect(token.encode("utf-8"))
+        # Verify before storing: a blob this same protector cannot open
+        # must fail here, at login, not later at daemon start. The
+        # existing stored token (if any) stays untouched on failure.
+        try:
+            roundtrip = protector.unprotect(blob)
+        except MuseTGError as exc:
+            raise MuseTGError(
+                "DPAPI verify failed; token not stored. "
+                "Run `muse-tg login` again in a fresh Terminal.") from exc
+        if roundtrip != token.encode("utf-8"):
+            raise MuseTGError(
+                "DPAPI verify mismatch; token not stored. "
+                "Run `muse-tg login` again in a fresh Terminal.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(
             f"token.dpapi.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
         try:
-            os.write(fd, blob)
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write storing token blob")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
+        # Read the tmp file back before replacing: the bytes on disk,
+        # not just the in-memory blob, must decrypt to the token.
+        # (Text-mode CRLF translation once corrupted this write.)
+        try:
+            on_disk = tmp.read_bytes()
+            if on_disk != blob or \
+                    protector.unprotect(on_disk) != token.encode("utf-8"):
+                raise MuseTGError(
+                    "DPAPI verify failed on disk; token not stored. "
+                    "Run `muse-tg login` again in a fresh Terminal.")
+        except MuseTGError:
+            tmp.unlink(missing_ok=True)
+            raise
         os.replace(tmp, self.path)
 
     def load(self) -> str:
@@ -1908,7 +1955,7 @@ class Daemon:
             self.store.home.mkdir(parents=True, exist_ok=True)
             tmp = self._watch_path.with_name(
                 f"watch.json.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
             try:
                 os.write(fd, (json.dumps(record, sort_keys=True)
                               + "\n").encode())
