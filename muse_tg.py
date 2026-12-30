@@ -68,7 +68,7 @@ from typing import Callable, Iterator, Optional, Protocol, Sequence
 
 import muse_tg_ui as ui
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PAIRING_TTL_SECONDS = 600          # 10 minutes
 PAIRING_MAX_ATTEMPTS = 5
@@ -864,6 +864,9 @@ class RexBridge:
     def doctor(self) -> dict:
         return self._client.doctor()
 
+    def sessions(self) -> list:
+        return self._client.sessions()
+
 
 class MockBridge:
     """Canned pane for demos/tests; records sends instead of typing."""
@@ -878,6 +881,13 @@ class MockBridge:
 
     def send(self, pane: str, text: str) -> None:
         self.sent.append((pane, text))
+
+    def doctor(self) -> dict:
+        return {"ok": True, "version": "mock", "error": None}
+
+    def sessions(self) -> list:
+        return [{"session_id": "session:mock-scratch",
+                 "label": "mock-scratch"}]
 
 
 # ---------------------------------------------------------------------------
@@ -3787,6 +3797,147 @@ def _spawn_detached(home: Path, rex_bin: Optional[str],
         f"daemon did not take its lock within 10s; check {log_path}")
 
 
+def _run_setup(home: Path, *, expect_username: Optional[str] = None,
+               rex_bin: Optional[str] = None,
+               server: Optional[str] = None,
+               mock_bridge: bool = False,
+               input_fn: Callable[[str], str] = input,
+               bridge=None, main_fn=None) -> int:
+    """Guided first-run setup. Every mutating step delegates to the
+    existing subcommand via main_fn, so login/pair/set-pane/start
+    security logic exists exactly once. Idempotent: done steps are
+    reported and skipped. Identity steps (token paste, pair-code
+    send) stay the user's; the token is only ever read by the
+    login subcommand's hidden prompt."""
+    if main_fn is None:
+        main_fn = main
+    store = StateStore(home)
+    base = ["--home", str(home)]
+
+    def step(argv: list, what: str) -> None:
+        rc = main_fn(base + argv)
+        if rc != 0:
+            raise MuseTGError(
+                f"setup stopped at {what}; fix the error above, then "
+                "re-run `muse-tg setup` (done steps are skipped)")
+
+    print("muse-tg setup: doctor -> login -> pane -> pair -> start. "
+          "Safe to re-run; done steps are skipped.")
+    # 1. Bridge/Rex reachable.
+    if bridge is None:
+        bridge = MockBridge() if mock_bridge else RexBridge(rex_bin, server)
+    try:
+        report = bridge.doctor()
+    except Exception as exc:
+        raise MuseTGError(
+            f"bridge doctor failed ({exc}); install Rex Server and "
+            "muse-rex-bridge, then re-run `muse-tg setup`. "
+            "Manual check: `muse-tg doctor`") from exc
+    if not report.get("ok"):
+        hints = "; ".join(str(h) for h in report.get("hints") or [])
+        raise MuseTGError(
+            "Rex/bridge not reachable: "
+            f"{report.get('error') or 'doctor not ok'}"
+            + (f" Hints: {hints}" if hints else "")
+            + " Fix that, then re-run `muse-tg setup`. "
+              "Manual check: `muse-tg doctor`")
+    print(f"[ok] Rex reachable (version {report.get('version')})")
+
+    # 2. Login only when no stored token.
+    state = store.load()
+    if TokenStore(home).stored:
+        print(f"[skip] token already stored"
+              + (f" for @{state.bot_username}" if state.bot_username else "")
+              + "; `muse-tg logout` + `muse-tg login` to switch bots")
+    else:
+        username = (expect_username or state.bot_username or "").strip()
+        if not username:
+            print("Create a bot with @BotFather in Telegram if you "
+                  "have not, enable two-step verification on your "
+                  "Telegram account, and keep the token private.")
+            username = input_fn("Bot username (e.g. my_bot): ").strip()
+        username = username.lstrip("@")
+        if not username:
+            raise MuseTGError(
+                "no bot username given; re-run `muse-tg setup "
+                "--expect-username your_bot_username`")
+        step(["login", "--expect-username", username], "login")
+        state = store.load()
+
+    # 3. Pane: keep an existing pin, else pick from live sessions.
+    state = store.load()
+    if state.pane:
+        print(f"[skip] pane already pinned: {state.pane} "
+              "(`muse-tg set-pane <session-id>` to change)")
+    else:
+        try:
+            sessions = bridge.sessions()
+        except Exception as exc:
+            raise MuseTGError(
+                f"could not list Rex sessions ({exc}); create one "
+                "with `rex new scratch`, or set it manually: "
+                "`muse-tg set-pane <session-id>` (ids from "
+                "`muse-rex sessions`), then re-run `muse-tg setup`"
+            ) from exc
+        usable = [x for x in sessions if isinstance(x, dict)
+                  and isinstance(x.get("session_id"), str)
+                  and _TARGET_RE.match(x["session_id"])]
+        if not usable:
+            raise MuseTGError(
+                "no Rex sessions found; create a scratch session "
+                "first (`rex new scratch`), then re-run "
+                "`muse-tg setup`")
+        print("Rex sessions:")
+        for i, sess in enumerate(usable, 1):
+            print(f"  {i}. {sanitize_pane(str(sess.get('label') or '(no label)'))[:80]}"
+                  f"  {sess['session_id']}")
+        choice = input_fn(
+            "Pick a session number (scratch pane first): ").strip()
+        pane = None
+        if choice.isdigit() and 1 <= int(choice) <= len(usable):
+            pane = usable[int(choice) - 1]["session_id"]
+        elif choice in [x["session_id"] for x in usable]:
+            pane = choice
+        if pane is None:
+            raise MuseTGError(
+                f"invalid choice {choice!r}; re-run `muse-tg setup` "
+                "and pick a listed number, or set it manually: "
+                "`muse-tg set-pane <session-id>`")
+        step(["set-pane", pane], "set-pane")
+        state = store.load()
+
+    # 4. Pair only when unpaired. --force: running setup is the
+    # explicit intent to replace any stale live code.
+    state = store.load()
+    if state.paired:
+        print("[skip] already paired "
+              "(`muse-tg unpair` locally to re-pair)")
+    else:
+        step(["pair", "--force"], "pair")
+
+    # 5. Resume a paired-but-paused state, then start detached.
+    state = store.load()
+    if state.paired and state.paused:
+        step(["resume"], "resume")
+    if _daemon_running(home):
+        print("[skip] daemon already running")
+    else:
+        start_argv = ["start"]
+        if rex_bin:
+            start_argv += ["--rex-bin", rex_bin]
+        if server:
+            start_argv += ["--server", server]
+        step(start_argv, "start")
+    state = store.load()
+    if state.paired:
+        print("Setup complete. Send /status to your bot in Telegram.")
+    else:
+        print("Setup complete. Now send the /start code above to "
+              "your bot in Telegram (Telegram Web lets you "
+              "copy-paste it), then /status and /capture.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="muse-tg",
@@ -3798,6 +3949,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="state directory (default ~/.muse-tg, env MUSE_TG_HOME)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_setup = sub.add_parser(
+        "setup", help="guided first-run setup (doctor, login, pane, "
+                      "pair, start); safe to re-run")
+    p_setup.add_argument("--expect-username", default=None,
+                         help="bot username for the login step")
+    p_setup.add_argument("--rex-bin", default=None)
+    p_setup.add_argument("--server", default=None,
+                         help="Rex server selector for the bridge")
+    p_setup.add_argument("--mock-bridge", action="store_true",
+                         help="canned bridge for demos/tests")
     p_login = sub.add_parser(
         "login", help="store the bot token (hidden prompt, DPAPI on Windows)")
     p_login.add_argument("--expect-username", default=None,
@@ -3895,6 +4056,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit = AuditLog(home)
     try:
         state = store.load()
+
+        if args.command == "setup":
+            return _run_setup(home,
+                              expect_username=args.expect_username,
+                              rex_bin=args.rex_bin, server=args.server,
+                              mock_bridge=args.mock_bridge)
 
         if args.command == "login":
             token = getpass.getpass("Bot token from @BotFather (hidden): ").strip()

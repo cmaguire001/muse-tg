@@ -2497,3 +2497,137 @@ class DetachedStartStopTest(unittest.TestCase):
             with self.assertRaises(MuseTGError) as ctx:
                 muse_tg._spawn_detached(home, None, None)
             self.assertIn("exited during startup", str(ctx.exception))
+
+
+class SetupWizardTest(unittest.TestCase):
+    def _fake_main(self, home, calls, fail_on=None):
+        def fake(argv):
+            calls.append(list(argv))
+            cmd = argv[2]
+            if cmd == fail_on:
+                return 2
+            store = StateStore(home)
+            state = store.load()
+            if cmd == "login":
+                TokenStore(home).path.parent.mkdir(parents=True,
+                                                   exist_ok=True)
+                TokenStore(home).path.write_bytes(b"blob")
+                state.bot_username = argv[argv.index(
+                    "--expect-username") + 1]
+                store.save(state)
+            elif cmd == "set-pane":
+                state.pane = argv[3]
+                state.bump()
+                store.save(state)
+            elif cmd == "pair":
+                pass  # pairing completes when owner sends the code
+            elif cmd == "resume":
+                state.paused = False
+                state.bump()
+                store.save(state)
+            elif cmd == "start":
+                pass
+            return 0
+        return fake
+
+    def test_fresh_setup_runs_all_steps(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            calls = []
+            answers = iter(["my_bot", "1"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = muse_tg._run_setup(
+                    home, bridge=MockBridge(),
+                    input_fn=lambda prompt: next(answers),
+                    main_fn=self._fake_main(home, calls))
+            self.assertEqual(rc, 0)
+            self.assertEqual([c[2] for c in calls],
+                             ["login", "set-pane", "pair", "start"])
+            self.assertIn("--expect-username", calls[0])
+            self.assertIn("my_bot", calls[0])
+            self.assertEqual(calls[1][3], "session:mock-scratch")
+            self.assertIn("--force", calls[2])
+            self.assertIn("Setup complete", out.getvalue())
+
+    def test_idempotent_already_done_skips(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(
+                owner_id=OWNER, chat_id=CHAT, pane="session:x",
+                paused=True, generation=3, bot_username="my_bot"))
+            TokenStore(home).path.write_bytes(b"blob")
+            calls = []
+            def no_input(prompt):
+                raise AssertionError("must not prompt when done")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = muse_tg._run_setup(
+                    home, bridge=MockBridge(), input_fn=no_input,
+                    main_fn=self._fake_main(home, calls))
+            self.assertEqual(rc, 0)
+            # Only resume (paired+paused) and start remain.
+            self.assertEqual([c[2] for c in calls], ["resume", "start"])
+            self.assertIn("[skip] token", out.getvalue())
+            self.assertIn("[skip] pane", out.getvalue())
+            self.assertIn("[skip] already paired", out.getvalue())
+
+    def test_doctor_failure_fails_loud_before_login(self):
+        class BadBridge(MockBridge):
+            def doctor(self):
+                return {"ok": False, "error": "rex binary not found",
+                        "hints": ["install Rex"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            calls = []
+            with self.assertRaises(MuseTGError) as ctx:
+                muse_tg._run_setup(
+                    home, bridge=BadBridge(),
+                    input_fn=lambda p: "my_bot",
+                    main_fn=self._fake_main(home, calls))
+            self.assertIn("rex binary not found", str(ctx.exception))
+            self.assertIn("muse-tg doctor", str(ctx.exception))
+            self.assertEqual(calls, [])
+
+    def test_no_sessions_and_bad_choice_fail_loud(self):
+        class EmptyBridge(MockBridge):
+            def sessions(self):
+                return []
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            TokenStore(home).path.write_bytes(b"blob")
+            with self.assertRaises(MuseTGError) as ctx:
+                muse_tg._run_setup(
+                    home, bridge=EmptyBridge(),
+                    input_fn=lambda p: "1",
+                    main_fn=self._fake_main(home, []))
+            self.assertIn("rex new scratch", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            TokenStore(home).path.write_bytes(b"blob")
+            with self.assertRaises(MuseTGError) as ctx:
+                muse_tg._run_setup(
+                    home, bridge=MockBridge(),
+                    input_fn=lambda p: "99",
+                    main_fn=self._fake_main(home, []))
+            self.assertIn("invalid choice", str(ctx.exception))
+
+    def test_step_failure_stops_with_rerun_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            calls = []
+            with self.assertRaises(MuseTGError) as ctx:
+                muse_tg._run_setup(
+                    home, bridge=MockBridge(),
+                    input_fn=lambda p: "my_bot",
+                    main_fn=self._fake_main(home, calls,
+                                            fail_on="login"))
+            self.assertIn("setup stopped at login", str(ctx.exception))
+            self.assertEqual([c[2] for c in calls], ["login"])

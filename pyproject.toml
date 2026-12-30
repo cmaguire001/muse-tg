@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-tg"
-version = "0.1.0"
+version = "0.2.0"
 description = "Telegram front door to one Rex pane via muse-rex-bridge, approval-gated"
 readme = "README.md"
 license = "MIT"
@@ -20,6 +20,10 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Terminals",
 ]
+
+[project.urls]
+Homepage = "https://github.com/cmaguire001/muse-tg"
+Repository = "https://github.com/cmaguire001/muse-tg"
 
 [project.scripts]
 muse-tg = "muse_tg:main"

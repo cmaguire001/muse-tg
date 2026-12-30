@@ -6,8 +6,8 @@
 > Rex Server users, not a supported product. Token storage is
 > Windows-only (DPAPI). Dogfooded live on the author's Windows PC
 > (DPAPI login, pairing, approved sends, waiting-answer buttons,
-> pause/resume, daemon restart) — still alpha: install from a
-> checkout, not PyPI, and test on a scratch pane first.
+> pause/resume, daemon restart) — still alpha: test on a scratch
+> pane first.
 
 ```
 Telegram on your phone
@@ -142,11 +142,25 @@ a Telegram account with two-step verification on, and a bot from
 hidden local prompt below, never into chat, argv, env, or a file.
 
 ```powershell
-# from this repo checkout (pulls muse-rex-bridge>=0.10.0,<1.0):
-pip install .
+pipx install muse-tg   # or: pip install muse-tg
+muse-tg setup          # doctor -> login -> pane -> pair -> start
+```
+
+`setup` is guided and safe to re-run: it checks Rex is reachable,
+asks for your bot username and token (hidden prompt) only if no
+token is stored, lists your Rex sessions to pick the pane, prints
+the one-time pair code, and starts the daemon detached. Done steps
+are skipped; a failed step stops with the exact fix and re-running
+resumes. Identity steps stay yours: pasting the token locally and
+sending the pair code from your Telegram account.
+
+Manual sequence (same steps, no wizard; from a checkout use
+`pip install .` instead of the pipx line):
+
+```powershell
+muse-tg doctor
 muse-tg login --expect-username your_bot_username   # hidden token prompt
 muse-tg set-pane <rex-session-id>   # id preferred over reusable label
-muse-tg doctor
 muse-tg pair        # prints a one-time /start code (10 min)
 muse-tg start       # detached daemon; survives terminal close
 muse-tg stop        # local stop; stays paused
@@ -325,7 +339,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-242 offline tests: pairing window/attempts/expiry, owner-only silence,
+247 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -346,7 +360,8 @@ DPAPI blob exact-byte storage with read-back verification before
 replace (a Windows text-mode write once corrupted blobs containing
 a newline byte; login now proves the stored blob decrypts),
 detached start/stop (lock refusal, child-exit log tail, local stop
-generation).
+generation), setup wizard (fresh run, idempotent skips, doctor /
+no-session / bad-choice / step failure paths).
 
 ## License
 

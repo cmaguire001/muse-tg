@@ -6,3 +6,6 @@ audit.jsonl
 token.dpapi
 *.lock
 .env*
+dist/
+build/
+*.egg-info/
