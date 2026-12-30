@@ -6,7 +6,7 @@ public port) -> muse-rex-bridge guard/audit -> Rex Server pane.
 Muse (or any supervisor) can still watch the same pane via the bridge.
 
 Ruthless MVP scope: ONE paired owner, ONE private chat, ONE pane,
-foreground daemon only. No topics, no multi-agent, no service install,
+foreground or detached daemon. No topics, no multi-agent, no service install,
 no webhook.
 
 Security model (see README for the full version)
@@ -54,6 +54,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 import unicodedata
@@ -212,6 +213,7 @@ class State:
     # edit succeeds, so a failed edit cannot strand pane text.
     pending_status_clears: list = field(default_factory=list)
     last_startup_notice_at: float = 0.0  # legacy, kept for state compat
+    stop_generation: int = 0  # local `stop` request; daemon exits past it
     _base_generation: Optional[int] = field(default=None, repr=False)
 
     @property
@@ -240,6 +242,7 @@ class State:
                 [chat_id, message_id]
                 for chat_id, message_id in self.pending_status_clears],
             "last_startup_notice_at": self.last_startup_notice_at,
+            "stop_generation": self.stop_generation,
         }
 
     @classmethod
@@ -277,6 +280,10 @@ class State:
                 or notice_at < 0:
             raise MuseTGError(
                 "state field last_startup_notice_at is corrupt")
+        stop_generation = raw.get("stop_generation", 0)
+        if not isinstance(stop_generation, int) \
+                or isinstance(stop_generation, bool) or stop_generation < 0:
+            raise MuseTGError("state field stop_generation is corrupt")
         for key in ("generation", "offset", "pairing_attempts"):
             if req_int(key) < 0:
                 raise MuseTGError(f"state field {key} is corrupt")
@@ -309,6 +316,7 @@ class State:
             status_chat_id=opt_int("status_chat_id"),
             pending_status_clears=pending_clears,
             last_startup_notice_at=float(notice_at),
+            stop_generation=stop_generation,
         )
         state._base_generation = state.generation
         return state
@@ -3621,11 +3629,19 @@ class Daemon:
                 "another muse-tg daemon is already running; refusing to "
                 "start a second poller") from None
         try:
+            start_generation = self.store.load().generation
             self._drop_pending_with_retry()
             self.offset = 0  # see __init__: persisted offsets go deaf
             self.startup_reconcile()
             backoff = 1.0
             while True:
+                try:
+                    if self.store.load().stop_generation > start_generation:
+                        print("muse-tg: local stop requested; stopping.",
+                              file=sys.stderr)
+                        return 0
+                except MuseTGError:
+                    pass  # corrupt state fails closed elsewhere
                 if self.token_path is not None and not self.token_path.exists():
                     print("muse-tg: stored token deleted (logout); stopping.",
                           file=sys.stderr)
@@ -3702,6 +3718,75 @@ def _verify_bot(telegram: TelegramClient, expected: Optional[str]) -> str:
     return username
 
 
+def _daemon_running(home: Path) -> bool:
+    """True when the singleton daemon lock is held by another process."""
+    lock = FileLock(home / "daemon.lock")
+    try:
+        lock.acquire()
+    except MuseTGError:
+        return True
+    lock.release()
+    return False
+
+
+def _spawn_detached(home: Path, rex_bin: Optional[str],
+                    server: Optional[str]) -> int:
+    """Start `muse-tg run` detached; return pid once its lock is held.
+
+    The child is a new process group/session so closing the terminal
+    (or an SSH session) does not kill it. Output appends to
+    daemon.log in the state home. Raises MuseTGError with the log
+    tail when the child exits before taking the daemon lock.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    log_path = home / "daemon.log"
+    argv = [sys.executable, "-m", "muse_tg", "--home", str(home), "run"]
+    if rex_bin:
+        argv += ["--rex-bin", rex_bin]
+    if server:
+        argv += ["--server", server]
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "close_fds": True}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            # Break out of the parent job object (SSH sessions kill
+            # their tree on close; detached alone does not escape).
+            | 0x01000000)  # CREATE_BREAKAWAY_FROM_JOB
+    else:
+        kwargs["start_new_session"] = True
+    with open(log_path, "ab") as log:
+        try:
+            proc = subprocess.Popen(argv, stdout=log,
+                                    stderr=subprocess.STDOUT, **kwargs)
+        except OSError:
+            if sys.platform != "win32":
+                raise
+            # Job object forbids breakaway: retry without it. The
+            # daemon then still survives terminal close, just not
+            # necessarily an SSH session teardown.
+            kwargs["creationflags"] &= ~0x01000000
+            proc = subprocess.Popen(argv, stdout=log,
+                                    stderr=subprocess.STDOUT, **kwargs)
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            tail = ""
+            try:
+                tail = log_path.read_bytes()[-2000:].decode(
+                    "utf-8", "replace").strip()
+            except OSError:
+                pass
+            raise MuseTGError(
+                f"daemon exited during startup (code {proc.returncode}); "
+                f"log tail: {tail or '(empty)'}")
+        if _daemon_running(home):
+            return proc.pid
+        time.sleep(0.2)
+    raise MuseTGError(
+        f"daemon did not take its lock within 10s; check {log_path}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="muse-tg",
@@ -3742,6 +3827,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--rex-bin", default=None)
     p_doctor.add_argument("--server", default=None)
 
+    p_start = sub.add_parser(
+        "start", help="start the daemon detached (survives terminal close)")
+    p_start.add_argument("--rex-bin", default=None)
+    p_start.add_argument("--server", default=None,
+                         help="Rex server selector for the bridge")
+    sub.add_parser("stop", help="stop the daemon locally and stay paused")
     p_run = sub.add_parser("run", help="run the daemon in the foreground")
     p_run.add_argument("--token-prompt", action="store_true",
                        help="prompt for the token, memory only (non-Windows)")
@@ -3854,7 +3945,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             audit.record("pair", outcome="code_issued",
                          generation=state.generation)
             _save_preserving_bookkeeping(store, state)
-            print("Start the daemon (`muse-tg run`) if it is not running, "
+            print("Start the daemon (`muse-tg start`) if it is not running, "
                   "then send this to your bot in Telegram within 10 minutes:")
             print(f"  /start {code}")
             print("Single use. Anyone with this code can pair until it is "
@@ -3889,6 +3980,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"pane: {state.pane or '(not set)'}")
             print(f"paused: {state.paused}")
             print(f"generation: {state.generation}")
+            print(f"daemon running: {_daemon_running(home)}")
             return 0
 
         if args.command in ("pause", "resume", "unpair"):
@@ -3969,6 +4061,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   f"version={report.get('version')} "
                   f"error={report.get('error')}")
             return 0 if report.get("ok") else 2
+
+        if args.command == "start":
+            if not TokenStore(home).stored:
+                raise MuseTGError(
+                    "no stored token; run `muse-tg login` first "
+                    "(detached start needs DPAPI storage)")
+            if _daemon_running(home):
+                raise MuseTGError(
+                    "daemon already running; `muse-tg status` shows state, "
+                    "`muse-tg stop` stops it")
+            state = store.load()
+            if state.stop_generation:
+                state.stop_generation = 0
+                _save_preserving_bookkeeping(store, state)
+            pid = _spawn_detached(home, args.rex_bin, args.server)
+            audit.record_best_effort("daemon", outcome="start_detached",
+                                     generation=state.generation,
+                                     pane=state.pane)
+            print(f"muse-tg daemon started detached (pid {pid}); "
+                  f"log: {home / 'daemon.log'}. "
+                  f"Paired: {state.paired}, paused: {state.paused}. "
+                  "`muse-tg stop` stops it and stays paused.")
+            return 0
+
+        if args.command == "stop":
+            state = store.load()
+            was_running = _daemon_running(home)
+            state.paused = True
+            state.bump()
+            state.stop_generation = state.generation
+            _save_preserving_bookkeeping(store, state)
+            audit.record_best_effort("kill", outcome="stop_local",
+                                     generation=state.generation,
+                                     pane=state.pane)
+            print("Stop requested and paused (generation "
+                  f"{state.generation}). "
+                  + ("The daemon exits within one poll cycle."
+                     if was_running else
+                     "No daemon was running; state stays paused."))
+            return 0
 
         if args.command == "run":
             telegram = TelegramClient(_load_token(args, home))

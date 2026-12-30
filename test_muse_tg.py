@@ -2420,3 +2420,80 @@ class ReviewFixDaemonTest(unittest.TestCase):
         h.tap(f"w:{capture_nonce}")
         self.assertIsNone(h.daemon._auto_reply)
         self.assertIn("No watch", h.telegram.callbacks[-1][1])
+
+
+class DetachedStartStopTest(unittest.TestCase):
+    def test_state_stop_generation_roundtrip_and_legacy(self):
+        state = State(generation=3, stop_generation=3)
+        loaded = State.from_dict(state.to_dict())
+        self.assertEqual(loaded.stop_generation, 3)
+        legacy = state.to_dict()
+        del legacy["stop_generation"]
+        self.assertEqual(State.from_dict(legacy).stop_generation, 0)
+        legacy["stop_generation"] = -1
+        with self.assertRaises(MuseTGError):
+            State.from_dict(legacy)
+
+    def test_stop_cli_pauses_and_requests_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = StateStore(home)
+            store.save(State(owner_id=OWNER, chat_id=CHAT, pane="p",
+                             paused=False, generation=1))
+            out = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stdout(out):
+                rc = muse_tg.main(["--home", str(home), "stop"])
+            self.assertEqual(rc, 0)
+            state = store.load()
+            self.assertTrue(state.paused)
+            self.assertEqual(state.stop_generation, state.generation)
+            self.assertIn("No daemon was running", out.getvalue())
+
+    def test_daemon_exits_on_local_stop(self):
+        h2 = Harness()
+        orig = h2.telegram.get_updates
+        calls = [0]
+        def get_updates(offset, timeout=30):
+            calls[0] += 1
+            if calls[0] == 1:
+                st = h2.state()
+                st.paused = True
+                st.bump()
+                st.stop_generation = st.generation
+                h2.store.save(st)
+            return []
+        h2.telegram.get_updates = get_updates
+        self.assertEqual(h2.daemon.run_forever(poll_timeout=0), 0)
+
+    def test_start_refuses_without_token_and_when_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            StateStore(home).save(State(generation=1))
+            err = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stderr(err):
+                rc = muse_tg.main(["--home", str(home), "start"])
+            self.assertEqual(rc, 2)
+            self.assertIn("no stored token", err.getvalue())
+            # Token present but daemon lock held: refuse second poller.
+            TokenStore(home).path.write_bytes(b"blob")
+            lock = FileLock(home / "daemon.lock").acquire()
+            try:
+                self.assertTrue(muse_tg._daemon_running(home))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = muse_tg.main(["--home", str(home), "start"])
+                self.assertEqual(rc, 2)
+                self.assertIn("already running", err.getvalue())
+            finally:
+                lock.release()
+            self.assertFalse(muse_tg._daemon_running(home))
+
+    def test_spawn_detached_child_exit_reports_log_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # No token/state: child `run` fails fast, log tail surfaces.
+            with self.assertRaises(MuseTGError) as ctx:
+                muse_tg._spawn_detached(home, None, None)
+            self.assertIn("exited during startup", str(ctx.exception))

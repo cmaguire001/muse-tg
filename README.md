@@ -23,7 +23,8 @@ you steer from Telegram. This exists because
 pi/Claude Code/Codex; Rex Server runs on Windows, and this daemon is the
 Windows-side Telegram layer for it. It is deliberately smaller than
 rex-tg: **one paired owner, one private chat, one pane, foreground
-daemon.** No topics, no multi-agent queue, no service install.
+daemon (foreground or detached).** No topics, no multi-agent queue,
+no service install.
 
 ## How a send works
 
@@ -147,7 +148,9 @@ muse-tg login --expect-username your_bot_username   # hidden token prompt
 muse-tg set-pane <rex-session-id>   # id preferred over reusable label
 muse-tg doctor
 muse-tg pair        # prints a one-time /start code (10 min)
-muse-tg run         # foreground daemon; Ctrl+C stops
+muse-tg start       # detached daemon; survives terminal close
+muse-tg stop        # local stop; stays paused
+# muse-tg run       # foreground alternative; Ctrl+C stops/pauses
 ```
 
 Then in Telegram, send `/start <code>` to your bot, then `/status`,
@@ -168,8 +171,14 @@ Windows user; copying it elsewhere does not decrypt it. On
 non-Windows there is no token storage: `muse-tg run --token-prompt`
 keeps it in memory for that run only.
 
-Local controls, usable while the daemon runs in another terminal:
-`muse-tg pause`, `muse-tg unpair`, `muse-tg logout`. The daemon
+Local controls, usable while the daemon runs:
+`muse-tg start`, `muse-tg stop`, `muse-tg pause`, `muse-tg unpair`,
+`muse-tg logout`. `start` spawns the daemon detached (new process
+group/session, output appended to `~/.muse-tg/daemon.log`), refuses
+when a daemon already holds the singleton lock, and fails loud with
+the log tail if the child exits during startup. `stop` pauses and
+requests exit within one poll cycle. `muse-tg status` reports
+whether the daemon lock is held. The daemon
 re-reads state on every update, on each poll cycle (so local
 pause/unpair/set-pane clears or refreshes the pinned status card),
 and again immediately before typing,
@@ -265,9 +274,10 @@ and leaves it paused.
 
 ## Honest limits (MVP)
 
-- Foreground only: no Windows service/Task Scheduler install yet, so
-  the daemon dies with its terminal. The PC must stay awake with Rex
-  running; muse-tg cannot wake it or start Rex.
+- No Windows service/Task Scheduler install yet: `muse-tg start`
+  detaches the daemon so it survives terminal close, but nothing
+  restarts it after a reboot or crash. The PC must stay awake with
+  Rex running; muse-tg cannot wake it or start Rex.
 - One pane, chosen locally. Switching panes is a local command, by
   design — Telegram cannot retarget typing.
 - No passive mirroring/streaming: the bot speaks on `/capture`,
@@ -315,7 +325,7 @@ upload, non-Windows token storage, hosted relay, service install.
 python -m unittest -v
 ```
 
-237 offline tests: pairing window/attempts/expiry, owner-only silence,
+242 offline tests: pairing window/attempts/expiry, owner-only silence,
 approve/deny/single-use/expiry/invalidation (pause, local unpair, pane
 change), stranger-tap does not consume approval, refusals, capture
 sanitizing/cooldown, kill/unpair, stale/replayed update rejection,
@@ -334,7 +344,9 @@ detail, capture
 truncation labelling, transcript stitching, raw/full-output paging,
 DPAPI blob exact-byte storage with read-back verification before
 replace (a Windows text-mode write once corrupted blobs containing
-a newline byte; login now proves the stored blob decrypts).
+a newline byte; login now proves the stored blob decrypts),
+detached start/stop (lock refusal, child-exit log tail, local stop
+generation).
 
 ## License
 
